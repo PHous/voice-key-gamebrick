@@ -3,33 +3,26 @@ import IOKit.hid
 import IOKit.hidsystem
 import CoreGraphics
 import AppKit
-import CoreAudio
 import ApplicationServices
 import Darwin
 
 struct Device: Identifiable {
     let id: UInt64
-    let name: String
-    let transport: String
+    var name: String { identity.name }
+    var transport: String { identity.transport }
     let raw: IOHIDDevice
     let usagePage: UInt32
     let usage: UInt32
-    let vendorID: UInt32?
-    let productID: UInt32?
+    var vendorID: UInt32? { identity.vendorID }
+    var productID: UInt32? { identity.productID }
     let locationID: UInt32?
-    let serial: String?
-    var preferred: Bool { ["iine", "gamebrick", "l116"].contains { name.lowercased().contains($0) } }
+    var serial: String? { identity.serial }
+    let identity: DeviceIdentity
+    let definition: DeviceDefinition?
+    let external: Bool
+    var preferred: Bool { definition?.matchesName(name) == true }
     var keyboard: Bool { usagePage == 1 && usage == 6 }
-    var gameBrickKeyboard: Bool { keyboard && vendorID == 0x4353 && productID == 0x9b09 }
-    var external: Bool {
-        let builtIn = IOHIDDeviceGetProperty(raw, "Built-In" as CFString) as? Bool ?? false
-        let kind = transport.lowercased()
-        return !builtIn && (kind.contains("usb") || kind.contains("bluetooth") || kind.contains("ble"))
-    }
-    var supported: Bool { external && keyboard && (preferred || gameBrickKeyboard) }
-    var identity: DeviceIdentity {
-        DeviceIdentity(name: name, transport: transport, vendorID: vendorID, productID: productID, serial: serial)
-    }
+    var supported: Bool { definition != nil }
     var candidate: DeviceCandidate {
         DeviceCandidate(registryID: id, identity: identity, supported: supported, external: external)
     }
@@ -41,14 +34,19 @@ struct Device: Identifiable {
         func property(_ key: String) -> Any? { IOHIDDeviceGetProperty(raw, key as CFString) }
         self.id = id
         self.raw = raw
-        name = property(kIOHIDProductKey) as? String ?? "未命名 HID 设备"
-        transport = property(kIOHIDTransportKey) as? String ?? ""
+        let name = property(kIOHIDProductKey) as? String ?? "未命名 HID 设备"
+        let transport = property(kIOHIDTransportKey) as? String ?? ""
         usagePage = property(kIOHIDPrimaryUsagePageKey) as? UInt32 ?? 0
         usage = property(kIOHIDPrimaryUsageKey) as? UInt32 ?? 0
-        vendorID = property(kIOHIDVendorIDKey) as? UInt32
-        productID = property(kIOHIDProductIDKey) as? UInt32
+        let vendorID = property(kIOHIDVendorIDKey) as? UInt32
+        let productID = property(kIOHIDProductIDKey) as? UInt32
         locationID = property(kIOHIDLocationIDKey) as? UInt32
-        serial = property(kIOHIDSerialNumberKey) as? String
+        let serial = property(kIOHIDSerialNumberKey) as? String
+        identity = DeviceIdentity(name: name, transport: transport, vendorID: vendorID,
+                                  productID: productID, serial: serial)
+        let builtIn = property("Built-In") as? Bool ?? false
+        external = !builtIn && identity.externalTransport
+        definition = DeviceRegistry.production.match(identity, builtIn: builtIn, page: usagePage, usage: usage)
     }
 }
 
@@ -191,47 +189,33 @@ private final class HIDSenderBridge {
     @Published var deviceID: UInt64? = nil
     @Published var selectedIdentity: DeviceIdentity? = nil
     @Published var mode: Mode = .demo
-    @Published var status = "等待连接 GameBrick"
+    @Published var status = "等待连接 \(DeviceDefinition.gameBrick.title)"
     @Published var log: [String] = []
     @Published var pressed: Set<HIDKey> = []
     @Published var lastEntry: String?
     @Published var learning: String?
-    @Published var audioName = "读取中"
     @Published var inputMonitoring = false
     @Published var accessibility = false
     @Published var showPermissionGuide = false
     @Published var restarting = false
-    @Published var voiceNotice: String? = nil
     @Published private(set) var wantsLive = false
 
     var permissionsReady: Bool { inputMonitoring && accessibility }
+    var setupStep: SetupStep {
+        SetupStep.current(input: inputMonitoring, access: accessibility, connected: isConnected)
+    }
     var supportedDevices: [Device] { devices.filter(\.supported) }
     var otherDevices: [Device] { devices.filter { $0.external && $0.keyboard && !$0.supported } }
     var selectedDevice: Device? { devices.first { $0.id == deviceID } }
     var isConnected: Bool { active != nil && active?.id == deviceID }
-    var speaking: Bool { profile.bindings.prefix(2).contains { pressed.contains($0.hid) } }
-    var heldName: String? { profile.bindings.first { pressed.contains($0.hid) }?.name }
-    var selectedTitle: String {
-        guard let name = selectedIdentity?.name.lowercased() else { return "GameBrick" }
-        return name.contains("iine") || name.contains("gamebrick") || name.contains("l116") ? "GameBrick" : (selectedIdentity?.name ?? "GameBrick")
-    }
-    var selectedSubtitle: String {
-        if let device = selectedDevice {
-            return "\(device.name) · \(device.transport) · 六键映射"
-        }
-        if let identity = selectedIdentity {
-            return "\(identity.name) · \(identity.transport) · 等待重新连接"
-        }
-        return "打开手柄并切换到 H 档后会自动连接"
-    }
-    var connectionTitle: String {
-        if isConnected { return "已连接" }
-        return selectedIdentity == nil ? "未连接" : "等待连接"
+    var mappingActive: Bool {
+        guard mode == .live, isConnected, let tap else { return false }
+        return CGEvent.tapIsEnabled(tap: tap)
     }
     var mappingStatus: String {
-        if mode == .live && isConnected, let tap, CGEvent.tapIsEnabled(tap: tap) { return "映射已启用" }
+        if mappingActive { return "映射已启用" }
         if wantsLive { return isConnected ? "正在启用映射" : "连接后自动启用映射" }
-        return isConnected ? "映射已暂停" : "映射未启用"
+        return isConnected && profile.ready ? "映射已暂停" : "映射未启用"
     }
 
     private var state = ControllerState()
@@ -245,9 +229,7 @@ private final class HIDSenderBridge {
     private let permissionGracePeriod: TimeInterval = 1.0
     private var pendingLearn: HIDKey?
     private var learningBlocked = Set<HIDKey>()
-    private var activeKeys = Set<HIDKey>()
-    private var report = KeyboardReport()
-    private var deduplicator = HIDValueDeduplicator()
+    private var input = DeviceInput()
     private var reportBuffer: UnsafeMutablePointer<UInt8>?
     private var sleeping = false
     private var senderBridge: HIDSenderBridge?
@@ -257,20 +239,20 @@ private final class HIDSenderBridge {
     private var previewMonitor: Any?
     private let source = CGEventSource(stateID: .hidSystemState)
     private let eventTag: Int64 = 0x564B4742
-    private var sentModifiers: [String: UInt64] = [:]
+    private var posting = ShortcutPostingState()
     private var discoveryTick = 0
-    private var audioTick = 0
     private var activeMissingTicks = 0
     private let selectedIdentityKey = "gamebrick-selected-device-v1"
 
     init() {
-        profile = Profile.load()
         if let data = UserDefaults.standard.data(forKey: selectedIdentityKey),
            let identity = try? JSONDecoder().decode(DeviceIdentity.self, from: data) {
             selectedIdentity = identity
+            profile = Profile.load(for: DeviceRegistry.production.definition(for: identity) ?? .gameBrick)
+        } else {
+            profile = Profile.load()
         }
-        profile.syncDoubaoIfAutomatic(DoubaoShortcuts.read())
-        persist()
+        profile.save()
         source?.localEventsSuppressionInterval = 0
         source?.setLocalEventsFilterDuringSuppressionState(
             [.permitLocalMouseEvents, .permitLocalKeyboardEvents, .permitSystemDefinedEvents],
@@ -278,7 +260,7 @@ private final class HIDSenderBridge {
         )
         IOHIDManagerSetDeviceMatching(manager, nil)
         registerManagerCallbacks()
-        refreshPermissions(initial: true)
+        refreshPermissions()
         if inputMonitoring && !managerOpen { refresh() }
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
@@ -327,7 +309,7 @@ private final class HIDSenderBridge {
         return now - (missingSince ?? now) < permissionGracePeriod
     }
 
-    func refreshPermissions(initial: Bool = false) {
+    func refreshPermissions() {
         guard !restarting else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let inputGranted = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
@@ -348,10 +330,6 @@ private final class HIDSenderBridge {
         )
         let inputChanged = inputMonitoring != previousInput
         let accessChanged = accessibility != previousAccess
-        if initial && !permissionsReady && !UserDefaults.standard.bool(forKey: "voicekey-permission-guide-shown") {
-            UserDefaults.standard.set(true, forKey: "voicekey-permission-guide-shown")
-            showPermissionGuide = true
-        }
         if inputChanged {
             if inputMonitoring {
                 if active == nil { refresh() }
@@ -373,28 +351,38 @@ private final class HIDSenderBridge {
         if wantsLive && permissionsReady && active != nil { enableMapping() }
     }
 
-    func requestPermission(_ pane: String) {
-        if pane == "Privacy_ListenEvent" {
+    // Ask only after a click. A system prompt and a deep link at the same time
+    // can hide one another. A repeat click always leads to the correct pane.
+    @discardableResult func requestPermission(_ step: SetupStep, retry: Bool) -> Bool {
+        let undecided = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeUnknown
+        switch step.permissionAction(retry: retry, inputUndecided: undecided) {
+        case .requestInput:
             _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
-        } else if pane == "Privacy_Accessibility" {
+        case .requestAccessibility:
             let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(options)
+        case .settings(let pane):
+            guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") else { return false }
+            return NSWorkspace.shared.open(url)
+        case nil:
+            return false
         }
         refreshPermissions()
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
-            NSWorkspace.shared.open(url)
-        }
+        return true
+    }
+
+    func openBluetoothSettings() -> Bool {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.BluetoothSettings") else { return false }
+        return NSWorkspace.shared.open(url)
     }
 
     func applicationDidBecomeActive() {
         refreshPermissions()
-        syncDoubaoShortcuts()
     }
 
     func refresh() {
         guard !sleeping, !restarting else { return }
         if active != nil { closeDevice(reason: "正在重新扫描设备", preserveSelection: true) }
-        syncDoubaoShortcuts()
         closeManager()
         guard inputMonitoring else {
             devices = []
@@ -406,7 +394,6 @@ private final class HIDSenderBridge {
         if managerOpen {
             IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
         }
-        refreshAudio()
         if !managerOpen {
             status = "HID 刷新失败 (\(result))，请检查输入监控权限"
             return
@@ -455,19 +442,11 @@ private final class HIDSenderBridge {
         if active != nil { return }
 
         let candidates = found.map(\.candidate)
-        if let reconnected = DeviceSelection.reconnect(from: candidates, last: selectedIdentity) {
-            deviceID = reconnected
-            if let identity = found.first(where: { $0.id == reconnected })?.identity {
-                selectedIdentity = identity
-            }
-            openSelected()
-            return
-        }
-        if selectedIdentity == nil, let initial = DeviceSelection.initial(from: candidates) {
-            deviceID = initial
-            if let identity = found.first(where: { $0.id == initial })?.identity {
-                selectedIdentity = identity
-            }
+        let next = selectedIdentity == nil
+            ? DeviceSelection.initial(from: candidates)
+            : DeviceSelection.reconnect(from: candidates, last: selectedIdentity)
+        if let next, let device = found.first(where: { $0.id == next }) {
+            prepare(device)
             openSelected()
             return
         }
@@ -475,7 +454,7 @@ private final class HIDSenderBridge {
         if selectedIdentity != nil {
             status = wantsLive ? "等待设备重新连接 · 映射会自动恢复" : "等待设备连接"
         } else if found.isEmpty {
-            status = "等待连接 GameBrick"
+            status = "等待连接 \(profile.device.title)"
         } else {
             status = "未检测到支持的设备 · 其他 HID 仍待适配"
         }
@@ -485,14 +464,26 @@ private final class HIDSenderBridge {
         guard let id, let device = devices.first(where: { $0.id == id }), device.supported else { return }
         guard id != deviceID || active == nil else { return }
         closeDevice(reason: "正在切换设备", preserveSelection: false)
-        deviceID = id
-        selectedIdentity = device.identity
+        prepare(device)
         persistSelectedIdentity()
         openSelected()
     }
 
+    // All previous outputs have been released by closeDevice before changing profiles.
+    private func prepare(_ device: Device) {
+        guard let definition = device.definition else { return }
+        if profile.device != definition {
+            profile.save()
+            wantsLive = false
+            profile = Profile.load(for: definition)
+        }
+        deviceID = device.id
+        selectedIdentity = device.identity
+    }
+
     private func openSelected() {
-        guard !sleeping, inputMonitoring, active == nil, let device = selectedDevice else { return }
+        guard !sleeping, inputMonitoring, active == nil, let device = selectedDevice,
+              device.definition == profile.device else { return }
         let result = IOHIDDeviceOpen(device.raw, IOOptionBits(kIOHIDOptionsTypeNone))
         guard result == kIOReturnSuccess else {
             status = "无法读取设备 (\(result)) · 请检查输入监控权限"
@@ -521,7 +512,7 @@ private final class HIDSenderBridge {
                 )
             }
         }, context)
-        if device.keyboard {
+        if profile.device.reports == .keyboard6KRO {
             let size = max(9, IOHIDDeviceGetProperty(device.raw, kIOHIDMaxInputReportSizeKey as CFString) as? Int ?? 64)
             let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: size)
             reportBuffer = buffer
@@ -585,10 +576,8 @@ private final class HIDSenderBridge {
         mode = .demo
         learning = nil
         pendingLearn = nil
-        activeKeys.removeAll()
+        input = DeviceInput()
         learningBlocked.removeAll()
-        report = KeyboardReport()
-        deduplicator = HIDValueDeduplicator()
         activeMissingTicks = 0
         if !preserveSelection {
             deviceID = nil
@@ -629,13 +618,11 @@ private final class HIDSenderBridge {
         wantsLive = false
         disableTapAndRelease()
         mode = active == nil ? .demo : .probe
-        syncDoubaoShortcuts()
         status = active == nil ? "等待设备连接" : "已连接 · 映射已暂停"
     }
 
     func start(live: Bool) {
         if !live { disableMapping(); return }
-        syncDoubaoShortcuts()
         guard profile.ready else {
             status = "请先为至少一颗按键设置快捷键"
             return
@@ -658,10 +645,9 @@ private final class HIDSenderBridge {
     }
 
     private func enableMapping() {
-        guard wantsLive, profile.ready, learning == nil, let active, permissionsReady else { return }
+        guard wantsLive, learning == nil, let active, permissionsReady else { return }
         if let tap, mode == .live, CGEvent.tapIsEnabled(tap: tap) { return }
-        if mode != .live { syncDoubaoShortcuts() }
-        guard profile.ready else { return }
+        guard profile.ready else { wantsLive = false; return }
         disableTapAndRelease()
         mode = .probe
         guard source != nil, active.external else {
@@ -721,6 +707,7 @@ private final class HIDSenderBridge {
 
     private func filterEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            reset()
             return Unmanaged.passUnretained(event)
         }
         guard mode == .live, [.keyDown, .keyUp, .flagsChanged].contains(type),
@@ -733,6 +720,7 @@ private final class HIDSenderBridge {
 
     private func restoreTapIfNeeded() {
         guard wantsLive, permissionsReady, mode == .live, let tap, !CGEvent.tapIsEnabled(tap: tap) else { return }
+        reset()
         CGEvent.tapEnable(tap: tap, enable: true)
     }
 
@@ -746,34 +734,34 @@ private final class HIDSenderBridge {
         tap = nil
         tapSource = nil
         senderIDs.removeAll()
-        sentModifiers.removeAll()
+        posting = ShortcutPostingState()
+    }
+
+    func cancelLearning() {
+        guard learning != nil else { return }
+        learning = nil
+        pendingLearn = nil
+        learningBlocked.removeAll()
     }
 
     func learn(_ id: String) {
-        guard mode == .probe else { return }
+        guard !wantsLive, mode == .probe else { return }
         reset()
         learning = id
         pendingLearn = nil
-        learningBlocked = activeKeys
+        learningBlocked = input.held
         append("请按下并松开 \(id)")
     }
 
     func receiveReport(_ bytes: [UInt8], reportID: UInt32) {
-        guard let delta = report.update(bytes, reportID: reportID) else { return }
-        for usage in delta.up { receive(page: 7, usage: usage, value: 0) }
-        for usage in delta.down { receive(page: 7, usage: usage, value: 1) }
+        for (key, value) in input.changes(bytes, reportID: reportID, for: profile.device) {
+            receive(page: key.page, usage: key.usage, value: value)
+        }
     }
 
     func receive(page: UInt32, usage: UInt32, value: Int) {
         let key = HIDKey(page: page, usage: usage)
-        guard let active, key.isInput else { return }
-        let now = ProcessInfo.processInfo.systemUptime
-        guard deduplicator.accepts(key, value: value, now: now) else { return }
-        if value != 0 {
-            guard activeKeys.insert(key).inserted else { return }
-        } else {
-            guard activeKeys.remove(key) != nil else { return }
-        }
+        guard active != nil, input.accept(key, value: value, now: ProcessInfo.processInfo.systemUptime) else { return }
         append("HID \(page):\(usage) = \(value)")
         if let learning {
             if learningBlocked.contains(key) {
@@ -783,29 +771,28 @@ private final class HIDSenderBridge {
             if value != 0, pendingLearn == nil { pendingLearn = key }
             if value == 0, pendingLearn == key {
                 let swapped = profile.learnUsage(usage, page: page, for: learning)
-                persist()
+                profile.save()
                 append("已识别 \(learning) → \(page):\(usage)" + (swapped.map { " · 已交换 \($0)" } ?? ""))
                 self.learning = nil
                 pendingLearn = nil
             }
             return
         }
-        let mapped = active.supported ? profile.resolveGameBrickInput(key) : key
-        dispatch(state.input(usage: mapped.usage, page: mapped.page, down: value != 0, profile: profile))
+        dispatch(state.input(usage: usage, page: page, down: value != 0, profile: profile))
         sync()
     }
 
     func hidLabel(_ binding: KeyMapping) -> String {
         let key = binding.hid
         let label = "\(key.page):\(key.usage)"
-        if selectedDevice?.supported == true, let alternate = profile.gameBrickAlternate(for: binding) {
+        if selectedDevice?.supported == true, let alternate = profile.device.alternate(for: binding, in: profile.bindings) {
             return label + " / \(alternate.page):\(alternate.usage)"
         }
         return label
     }
 
     func simulate(_ id: String, down: Bool) {
-        guard mode != .live, learning == nil, let binding = profile.bindings.first(where: { $0.id == id }) else { return }
+        guard !wantsLive, mode != .live, learning == nil, let binding = profile.bindings.first(where: { $0.id == id }) else { return }
         dispatch(state.input(usage: binding.usage, page: binding.hid.page, down: down, profile: profile))
         sync()
     }
@@ -821,11 +808,6 @@ private final class HIDSenderBridge {
                 enableMapping()
             }
         }
-        audioTick += 1
-        if audioTick >= 50 {
-            audioTick = 0
-            refreshAudio()
-        }
     }
 
     private func sync() {
@@ -833,34 +815,28 @@ private final class HIDSenderBridge {
         if lastEntry != state.lastEntry { lastEntry = state.lastEntry }
     }
 
-    func selectInputMethod(_ name: String) {
-        guard mode != .live else { return }
-        let doubao = name == DoubaoShortcuts.method ? DoubaoShortcuts.read() : nil
-        profile.selectInputMethod(name, doubao: doubao)
-        voiceNotice = doubao?.disabled == true ? "豆包输入法的语音快捷键已关闭" : nil
-        profileChanged()
-    }
+    var canEditMappings: Bool { !wantsLive && mode != .live && learning == nil }
 
-    private func syncDoubaoShortcuts() {
-        guard mode != .live, profile.inputMethod == DoubaoShortcuts.method else { return }
-        let settings = DoubaoShortcuts.read()
-        profile.syncDoubaoIfAutomatic(settings)
-        voiceNotice = settings.disabled ? "豆包输入法的语音快捷键已关闭" : nil
-        persist()
+    func applyVoiceShortcuts(_ selected: [String: Shortcut], using method: BoundIME, enable: Bool) {
+        guard canEditMappings else { return }
+        var updated = profile
+        updated.applyVoiceShortcuts(selected, using: method)
+        guard updated.valid, updated != profile else { return }
+        let firstShortcut = enable && !profile.ready && permissionsReady && isConnected
+        profile = updated
+        if firstShortcut {
+            profileChanged()
+            setMappingEnabled(true)
+        }
     }
 
     func append(_ text: String) { log = Array(([text] + log).prefix(50)) }
 
     func profileChanged() {
         guard mode != .live else { return }
+        if !profile.ready { wantsLive = false }
         reset()
-        persist()
-    }
-
-    private func persist() {
-        if profile.valid, let data = try? JSONEncoder().encode(profile) {
-            UserDefaults.standard.set(data, forKey: Profile.storageKey)
-        }
+        profile.save()
     }
 
     private func persistSelectedIdentity() {
@@ -873,18 +849,9 @@ private final class HIDSenderBridge {
     private func post(_ shortcut: Shortcut, id: String, down: Bool) {
         guard mode == .live, let source,
               let event = CGEvent(keyboardEventSource: source, virtualKey: shortcut.key, keyDown: down) else { return }
-        let heldFlags = sentModifiers.values.reduce(UInt64(0), |)
-        if Shortcut.postingFlags(for: shortcut.key) != nil {
-            if down {
-                sentModifiers[id] = shortcut.postingFlags.rawValue
-            } else {
-                sentModifiers.removeValue(forKey: id)
-            }
-            event.type = .flagsChanged
-            event.flags = CGEventFlags(rawValue: sentModifiers.values.reduce(UInt64(0), |))
-        } else {
-            event.flags = CGEventFlags(rawValue: shortcut.postingFlags.rawValue | heldFlags)
-        }
+        guard let flags = posting.transition(shortcut, id: id, down: down) else { return }
+        if Shortcut.modifierFlag(for: shortcut.key) != nil { event.type = .flagsChanged }
+        event.flags = flags
         event.setIntegerValueField(.eventSourceUserData, value: eventTag)
         event.post(tap: .cghidEventTap)
     }
@@ -893,28 +860,6 @@ private final class HIDSenderBridge {
         for case .shortcut(let binding, let down) in outputs {
             append("\(mode == .live ? "发送" : "预览") · \(binding.name) · \(down ? "按下" : "松开") · \(binding.shortcut?.title ?? "未设置")")
             if let shortcut = binding.shortcut { post(shortcut, id: binding.id, down: down) }
-        }
-    }
-
-    private func refreshAudio() {
-        var input = AudioDeviceID(0)
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        if AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &input) == noErr, input != 0 {
-            address.mSelector = kAudioObjectPropertyName
-            var name: Unmanaged<CFString>?
-            size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-            if AudioObjectGetPropertyData(input, &address, 0, nil, &size, &name) == noErr, let name {
-                audioName = name.takeRetainedValue() as String
-            } else {
-                audioName = "未知输入设备"
-            }
-        } else {
-            audioName = "未检测到默认输入"
         }
     }
 

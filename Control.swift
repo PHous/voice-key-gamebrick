@@ -1,6 +1,31 @@
 import Foundation
 import CoreGraphics
 
+enum SetupStep: Int, CaseIterable {
+    case input = 1, accessibility, pairing, complete
+
+    enum PermissionAction: Equatable {
+        case requestInput, requestAccessibility, settings(String)
+    }
+
+    func permissionAction(retry: Bool, inputUndecided: Bool) -> PermissionAction? {
+        switch self {
+        case .input:
+            return !retry && inputUndecided ? .requestInput : .settings("Privacy_ListenEvent")
+        case .accessibility:
+            return retry ? .settings("Privacy_Accessibility") : .requestAccessibility
+        case .pairing, .complete:
+            return nil
+        }
+    }
+
+    static func current(input: Bool, access: Bool, connected: Bool) -> Self {
+        if !input { return .input }
+        if !access { return .accessibility }
+        return connected ? .complete : .pairing
+    }
+}
+
 struct Shortcut: Codable, Equatable {
     var key: UInt16
     var flags: UInt64 = 0
@@ -123,21 +148,13 @@ struct DoubaoShortcuts: Equatable {
     ]
     static let fn = Shortcut(key: 63, flags: 0x800000)
     static let rightOption = Shortcut(key: 61, flags: 0x080000)
-    static let legacyAutomatic = ["A": fn, "B": rightOption]
     static var activityURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/DoubaoIme/.com.apple.xpc.activityd/com.apple.xpc.activity")
     }
-    var a: Shortcut?
-    var b: Shortcut?
+    var longPress: Shortcut?
+    var toggle: Shortcut?
     var disabled: Bool
-
-    var mappings: [String: Shortcut] {
-        var result: [String: Shortcut] = [:]
-        result["A"] = a
-        result["B"] = b
-        return result
-    }
 
     static func read(defaults: UserDefaults = .standard, activityURL: URL = DoubaoShortcuts.activityURL) -> Self {
         var settings: [String: Any] = [:]
@@ -158,7 +175,7 @@ struct DoubaoShortcuts: Equatable {
             for key in settingKeys where archived[key] != nil { settings[key] = archived[key] }
         }
         guard settings.keys.contains(where: { $0.hasSuffix("KeyCode") || $0.hasSuffix("KeyDisplay") }) else {
-            return Self(a: nil, b: nil, disabled: false)
+            return Self(longPress: nil, toggle: nil, disabled: false)
         }
         return resolve(settings)
     }
@@ -236,7 +253,7 @@ struct DoubaoShortcuts: Equatable {
     }
 
     static func resolve(_ settings: [String: Any]) -> Self {
-        func resolveKey(_ prefix: String, fallback: Shortcut) -> Shortcut? {
+        func resolveKey(_ prefix: String) -> Shortcut? {
             if let display = settings[prefix + "KeyDisplay"] as? String {
                 let text = display.trimmingCharacters(in: .whitespacesAndNewlines)
                 if ["未设置", "无", "none", "not set", "未配置"].contains(text.lowercased()) { return nil }
@@ -250,166 +267,72 @@ struct DoubaoShortcuts: Equatable {
                 let shortcut = Shortcut(key: key, flags: masked == 0 ? Shortcut.modifierFlag(for: key) ?? 0 : masked)
                 return shortcut.valid ? shortcut : nil
             }
-            return settings[prefix + "KeyDisplay"] == nil ? fallback : nil
+            return nil
         }
         let longEnabled = settings["isStartASRShortcutEnable"] as? Bool
         let toggleEnabled = settings["isGloableASRShortcutEnable"] as? Bool
-        let longKey = resolveKey("asrLongPressShortcut", fallback: fn)
-        let toggleKey = resolveKey("asrShortcut", fallback: rightOption)
-        let disabled = longEnabled == false && toggleEnabled == false && (longKey != nil || toggleKey != nil)
-        if longKey == nil && toggleKey == nil { return Self(a: nil, b: nil, disabled: false) }
-        return Self(a: longEnabled == false ? nil : longKey,
-                    b: toggleEnabled == false ? nil : toggleKey, disabled: disabled)
+        let longKey = resolveKey("asrLongPressShortcut")
+        let toggleKey = resolveKey("asrShortcut")
+        let disabled = longEnabled == false && toggleEnabled == false &&
+            (longKey != nil || toggleKey != nil || !settings.keys.contains { $0.hasSuffix("KeyCode") || $0.hasSuffix("KeyDisplay") })
+        return Self(longPress: longEnabled == false ? nil : longKey,
+                    toggle: toggleEnabled == false ? nil : toggleKey, disabled: disabled)
     }
 }
 
+enum BoundIME: String, CaseIterable {
+    case doubao = "豆包输入法"
+    case wechat = "微信输入法"
+}
+
 struct Profile: Codable, Equatable {
-    static let storageKey = "gamebrick-profile-v6"
-    var bindings = [KeyMapping(id: "A", usage: 4, name: "语音键 A"), KeyMapping(id: "B", usage: 5, name: "语音键 B"),
-                    KeyMapping(id: "↑", usage: 82, name: "AI 入口 1"), KeyMapping(id: "↓", usage: 81, name: "AI 入口 2"),
-                    KeyMapping(id: "←", usage: 80, name: "AI 入口 3"), KeyMapping(id: "→", usage: 79, name: "AI 入口 4")]
+    // Only persist user choices. The registry owns hardware and UI metadata.
+    private enum CodingKeys: String, CodingKey {
+        case bindings, inputMethod, voiceMethods, doubaoAutomatic
+    }
+    private(set) var device: DeviceDefinition = .gameBrick
+    var bindings: [KeyMapping]
+
+    init(device: DeviceDefinition = .gameBrick) {
+        self.device = device
+        bindings = device.buttons.map(\.mapping)
+    }
+
     var inputMethod: String? = nil
     var voiceMethods: [String: [String: Shortcut]]? = nil
     var doubaoAutomatic: [String: Shortcut]? = nil
 
-    private var abShortcuts: [String: Shortcut] {
-        var result: [String: Shortcut] = [:]
-        for binding in bindings where ["A", "B"].contains(binding.id) {
-            if let shortcut = binding.shortcut { result[binding.id] = shortcut }
+    var boundIME: BoundIME? { inputMethod.flatMap(BoundIME.init(rawValue:)) }
+
+    mutating func applyVoiceShortcuts(_ selected: [String: Shortcut], using method: BoundIME) {
+        let voiceIDs = device.voiceIDs
+        let changes = selected.filter { voiceIDs.contains($0.key) && $0.value.valid }
+        guard !changes.isEmpty else { return }
+        for index in bindings.indices {
+            if let value = changes[bindings[index].id] { bindings[index].shortcut = value }
         }
-        return result
+        inputMethod = method.rawValue
+        doubaoAutomatic = nil
     }
 
-    mutating func selectInputMethod(_ name: String, doubao: DoubaoShortcuts? = nil) {
-        let current = inputMethod ?? "待选择"
-        guard current != name else { return }
-        var profiles = voiceMethods ?? [:]
-        profiles[current] = abShortcuts
-        inputMethod = name
-        voiceMethods = profiles
-        if name == DoubaoShortcuts.method {
-            let settings = doubao ?? .read()
-            if voiceMethods?[name] == nil && (settings.disabled || !settings.mappings.isEmpty) {
-                voiceMethods?[name] = settings.mappings
-                doubaoAutomatic = settings.mappings
-            } else if voiceMethods?[name] != nil {
-                for index in bindings.indices where ["A", "B"].contains(bindings[index].id) {
-                    bindings[index].shortcut = voiceMethods?[name]?[bindings[index].id]
-                }
-                syncDoubaoIfAutomatic(settings)
-            }
-        }
-        for index in bindings.indices where ["A", "B"].contains(bindings[index].id) {
-            bindings[index].shortcut = voiceMethods?[name]?[bindings[index].id]
-        }
+    func save(to defaults: UserDefaults = .standard) {
+        guard valid, let data = try? JSONEncoder().encode(self) else { return }
+        defaults.set(data, forKey: device.storageKey)
     }
 
-    mutating func syncDoubaoIfAutomatic(_ settings: DoubaoShortcuts) {
-        guard inputMethod == DoubaoShortcuts.method, settings.disabled || !settings.mappings.isEmpty else { return }
-        let previous = doubaoAutomatic
-        var automatic = previous
-        let targets = settings.mappings
-        for index in bindings.indices where ["A", "B"].contains(bindings[index].id) {
-            let id = bindings[index].id
-            let current = bindings[index].shortcut
-            let eligible = current == DoubaoShortcuts.legacyAutomatic[id] ||
-                (previous != nil && current == previous?[id]) || (previous == nil && voiceMethods?[DoubaoShortcuts.method] == nil && current == nil)
-            guard eligible else { continue }
-            let target = targets[id]
-            bindings[index].shortcut = target
-            if automatic == nil { automatic = [:] }
-            if let target {
-                automatic?[id] = target
-            } else {
-                automatic?.removeValue(forKey: id)
+    static func load(for device: DeviceDefinition = .gameBrick, from defaults: UserDefaults = .standard) -> Profile {
+        if let data = defaults.data(forKey: device.storageKey),
+           var profile = try? JSONDecoder().decode(Profile.self, from: data) {
+            profile.device = device
+            if profile.valid { return profile }
+        }
+        if device == .gameBrick {
+            for version in stride(from: 5, through: 1, by: -1) {
+                if let data = defaults.data(forKey: "gamebrick-profile-v\(version)"),
+                   let profile = migrate(data, version: version) { return profile }
             }
         }
-        guard automatic != nil else { return }
-        doubaoAutomatic = automatic
-        let current = abShortcuts
-        voiceMethods = voiceMethods ?? [:]
-        voiceMethods?[DoubaoShortcuts.method] = current
-    }
-
-    static func load(from defaults: UserDefaults = .standard) -> Profile {
-        if let data = defaults.data(forKey: storageKey),
-           let profile = try? JSONDecoder().decode(Profile.self, from: data), profile.valid { return profile }
-        for version in stride(from: 5, through: 1, by: -1) {
-            if let data = defaults.data(forKey: "gamebrick-profile-v\(version)"),
-               let profile = migrate(data, version: version) { return profile }
-        }
-        return Profile()
-    }
-
-    static func migrate(_ data: Data, version: Int) -> Profile? {
-        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let old = root["bindings"] as? [[String: Any]] else { return nil }
-        func shortcut(_ raw: Any?) -> Shortcut? {
-            guard let raw, JSONSerialization.isValidJSONObject(raw),
-                  let data = try? JSONSerialization.data(withJSONObject: raw),
-                  let decoded = try? JSONDecoder().decode(Shortcut.self, from: data), decoded.valid else { return nil }
-            return decoded
-        }
-        func slot(_ row: [String: Any], _ kind: String) -> Shortcut? {
-            shortcut(row[kind + "Shortcut"]) ?? shortcut(row[kind]) ?? shortcut((row[kind] as? [String: Any])?["shortcut"])
-        }
-        func voice(_ row: [String: Any]) -> [String: Shortcut] {
-            let aRow = row["A"] as? [String: Any] ?? [:]
-            let bRow = row["B"] as? [String: Any] ?? [:]
-            let hold = shortcut(row["A.hold"]) ?? slot(aRow, "hold")
-            let tap = shortcut(row["A.tap"]) ?? slot(aRow, "tap")
-            let a = aRow["trigger"] as? String == "disabled" ? nil : hold ?? shortcut(row["A"]) ?? shortcut(aRow["shortcut"]) ?? tap
-            let explicitB = bRow["trigger"] as? String == "disabled" ? nil : shortcut(row["B"]) ?? shortcut(bRow["shortcut"]) ?? shortcut(row["B.tap"]) ?? slot(bRow, "tap") ?? shortcut(row["B.hold"]) ?? slot(bRow, "hold")
-            let b = bRow["trigger"] as? String == "disabled" ? nil : (explicitB == a || explicitB == nil ? tap : explicitB)
-            var result: [String: Shortcut] = [:]
-            result["A"] = a
-            if b != a { result["B"] = b }
-            return result
-        }
-        func normalizeDoubao(_ mapping: [String: Shortcut]) -> [String: Shortcut] {
-            if mapping["A"] == DoubaoShortcuts.fn && (mapping["B"] == nil || mapping["B"] == DoubaoShortcuts.fn) {
-                return ["A": DoubaoShortcuts.fn, "B": DoubaoShortcuts.rightOption]
-            }
-            return mapping
-        }
-        var result = Profile()
-        result.inputMethod = root["inputMethod"] as? String
-        for index in result.bindings.indices {
-            let id = result.bindings[index].id
-            guard let row = old.first(where: { $0["id"] as? String == id }) else { continue }
-            let name = row["name"] as? String
-            if let name, !(id == "A" && name == "按住说话"), !(id == "B" && name == "开始 / 结束说话") { result.bindings[index].name = name }
-            if let usage = row["usage"] as? UInt32 { result.bindings[index].usage = usage }
-            if let page = row["page"] as? UInt32 { result.bindings[index].page = page }
-            if let key = row["hid"] as? [String: Any] {
-                if let usage = key["usage"] as? UInt32 { result.bindings[index].usage = usage }
-                if let page = key["page"] as? UInt32 { result.bindings[index].page = page }
-            }
-            if row["trigger"] as? String == "disabled" { continue }
-            let hold = slot(row, "hold"), tap = slot(row, "tap")
-            result.bindings[index].shortcut = (id == "A" ? hold ?? tap : tap ?? hold) ?? shortcut(row["shortcut"])
-        }
-        if version == 5, result.bindings[1].shortcut == result.bindings[0].shortcut || result.bindings[1].shortcut == nil {
-            if let aRow = old.first(where: { $0["id"] as? String == "A" }),
-               let tap = slot(aRow, "tap"), tap != result.bindings[0].shortcut {
-                result.bindings[1].shortcut = tap
-            } else { result.bindings[1].shortcut = nil }
-        }
-        if let methods = root["voiceMethods"] as? [String: [String: Any]] {
-            result.voiceMethods = methods.mapValues(voice)
-            if let mapping = result.voiceMethods?[DoubaoShortcuts.method] {
-                result.voiceMethods?[DoubaoShortcuts.method] = normalizeDoubao(mapping)
-            }
-        }
-        if result.inputMethod == DoubaoShortcuts.method {
-            let current = Dictionary(uniqueKeysWithValues: result.bindings.prefix(2).compactMap { key in key.shortcut.map { (key.id, $0) } })
-            let normalized = normalizeDoubao(current)
-            for index in 0..<2 { result.bindings[index].shortcut = normalized[result.bindings[index].id] }
-        }
-        if result.inputMethod != nil, result.bindings[0].shortcut == result.bindings[1].shortcut {
-            result.bindings[1].shortcut = nil
-        }
-        return result.valid ? result : nil
+        return Profile(device: device)
     }
 
     @discardableResult mutating func learnUsage(_ usage: UInt32, page: UInt32 = 7, for id: String) -> String? {
@@ -426,22 +349,13 @@ struct Profile: Codable, Equatable {
         return other.map { bindings[$0].id }
     }
 
-    func gameBrickAlternate(for binding: KeyMapping) -> HIDKey? {
-        let alternate: HIDKey
-        switch (binding.id, binding.hid.page, binding.hid.usage) {
-        case ("A", 7, 4): alternate = HIDKey(usage: 40)
-        case ("B", 7, 5): alternate = HIDKey(usage: 44)
-        default: return nil
-        }
-        return bindings.contains(where: { $0.hid == alternate }) ? nil : alternate
-    }
-
-    func resolveGameBrickInput(_ key: HIDKey) -> HIDKey {
-        bindings.first(where: { gameBrickAlternate(for: $0) == key })?.hid ?? key
+    func resolveInput(_ key: HIDKey) -> HIDKey {
+        bindings.first(where: { device.alternate(for: $0, in: bindings) == key })?.hid ?? key
     }
 
     var valid: Bool {
-        Set(bindings.map(\.id)) == Set(["A","B","↑","↓","←","→"]) && bindings.count == 6 &&
+        !bindings.isEmpty && bindings.count == device.buttons.count &&
+        Set(bindings.map(\.id)) == Set(device.buttons.map(\.id)) &&
         Set(bindings.map(\.hid)).count == bindings.count && bindings.allSatisfy {
             $0.hid.page != 0 && $0.usage != 0 && !$0.name.trimmingCharacters(in: .whitespaces).isEmpty && ($0.shortcut?.valid ?? true)
         }
@@ -453,53 +367,50 @@ enum Output: Equatable {
     case shortcut(KeyMapping, Bool)
 }
 
+struct ShortcutPostingState {
+    private var held: [String: Shortcut] = [:]
+
+    mutating func transition(_ shortcut: Shortcut, id: String, down: Bool) -> CGEventFlags? {
+        if down {
+            guard held[id] == nil else { return nil }
+            held[id] = shortcut
+        } else {
+            guard held[id] == shortcut else { return nil }
+            held.removeValue(forKey: id)
+        }
+        let modifier = Shortcut.modifierFlag(for: shortcut.key) != nil
+        guard !held.contains(where: { $0.key != id && $0.value == shortcut }) else { return nil }
+        var flags = modifier ? 0 : shortcut.postingFlags.rawValue
+        for pressed in held.values where Shortcut.modifierFlag(for: pressed.key) != nil {
+            flags |= pressed.postingFlags.rawValue
+        }
+        return CGEventFlags(rawValue: flags)
+    }
+}
+
 struct ControllerState {
     var pressed = Set<HIDKey>()
     var lastEntry: String?
     private var active: [HIDKey: KeyMapping] = [:]
 
     mutating func input(usage: UInt32, page: UInt32 = 7, down: Bool, profile: Profile) -> [Output] {
-        let key = HIDKey(page: page, usage: usage)
-        guard let binding = profile.bindings.first(where: { $0.hid == key }) else { return [] }
-        if down {
-            guard pressed.insert(key).inserted else { return [] }
-            lastEntry = binding.name
-            guard binding.shortcut != nil else { return [] }
-            active[key] = binding
-            return [.shortcut(binding, true)]
+        let key = profile.resolveInput(HIDKey(page: page, usage: usage))
+        if !down {
+            pressed.remove(key)
+            guard let previous = active.removeValue(forKey: key) else { return [] }
+            return [.shortcut(previous, false)]
         }
-        pressed.remove(key)
-        guard let previous = active.removeValue(forKey: key) else { return [] }
-        return [.shortcut(previous, false)]
+        guard let binding = profile.bindings.first(where: { $0.hid == key }) else { return [] }
+        guard pressed.insert(key).inserted else { return [] }
+        lastEntry = binding.name
+        guard binding.shortcut != nil else { return [] }
+        active[key] = binding
+        return [.shortcut(binding, true)]
     }
     mutating func reset() -> [Output] {
         let result = active.values.sorted { $0.id < $1.id }.map { Output.shortcut($0, false) }
         active.removeAll()
         pressed.removeAll()
         return result
-    }
-}
-
-struct KeyboardReport {
-    private(set) var usages = Set<UInt32>()
-    mutating func update(_ bytes: [UInt8], reportID: UInt32) -> (down: [UInt32], up: [UInt32])? {
-        let offset = reportID != 0 && bytes.count >= 9 && UInt32(bytes[0]) == reportID ? 1 : 0
-        guard bytes.count >= offset + 8 else { return nil }
-        let keys = bytes[(offset + 2)..<(offset + 8)]
-        guard !keys.contains(where: { (1...3).contains($0) }) else { return nil }
-        var next = Set(keys.filter { $0 != 0 }.map(UInt32.init))
-        for bit in 0..<8 where bytes[offset] & (1 << bit) != 0 { next.insert(UInt32(224 + bit)) }
-        let changes = (next.subtracting(usages).sorted(), usages.subtracting(next).sorted())
-        usages = next
-        return changes
-    }
-}
-
-struct HIDValueDeduplicator {
-    private var recent: [HIDKey: (value: Int, time: TimeInterval)] = [:]
-    mutating func accepts(_ key: HIDKey, value: Int, now: TimeInterval) -> Bool {
-        if let last = recent[key], last.value == value, now - last.time < 0.030 { return false }
-        recent[key] = (value, now)
-        return true
     }
 }

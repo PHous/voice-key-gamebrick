@@ -1,0 +1,26 @@
+Voice Key Community · macOS 14 及以上
+适用于 Apple 芯片和 Intel Mac。本版本未经过 Apple 公证。
+
+安装
+1. 确认下载来源可靠。退出正在运行的 Voice Key。
+2. 把 Voice Key Community 拖到旁边的 Applications（应用程序）文件夹。
+3. 推出磁盘，从「应用程序」打开 Voice Key Community。
+
+第一次打开
+如果系统仅提示无法验证开发者或无法验证应用是否包含恶意软件，请先确认发布来源和文件可信。
+确认后，可在尝试打开后进入「系统设置 → 隐私与安全性」，在「安全性」中核对应用名称，选择「仍要打开」并按提示确认。
+若系统提示文件损坏、将损坏电脑、检测到恶意软件，或设备管理策略禁止打开，请停止安装。
+无需修改全局安全策略或运行终端脚本。Apple 说明 https://support.apple.com/zh-cn/102445
+
+第一次使用
+按应用引导，先开启「输入监控」以识别手柄，再开启「辅助功能」以发送快捷键。
+在权限列表中选择 Voice Key Community。若系统要求重新打开，按提示操作。
+应用会检查权限并引导配对手柄。连接后选择输入法或直接录制快捷键。语音及麦克风由输入法管理。
+
+更新
+先退出旧版，再用同一可信来源的新版替换 Voice Key Community。系统可能再次要求确认或授权。
+社区版单独保存设置，不会自动导入 Voice Key GameBrick 的按键。请勿替换原来的 Voice Key GameBrick。
+
+从源码构建（仅开发者需要）
+安装 Xcode Command Line Tools 和 Python 3，在解压后的源码根目录运行 ./community.sh。
+构建结果在 .build/community/ 下。源码包只包含构建 Mac 社区版所需的文件。

@@ -3,19 +3,125 @@ import CoreGraphics
 
 @main struct ControlTest {
     static func main() throws {
+        for connected in [false, true] {
+            for access in [false, true] {
+                assert(SetupStep.current(input: false, access: access, connected: connected) == .input)
+            }
+            assert(SetupStep.current(input: true, access: false, connected: connected) == .accessibility)
+        }
+        assert(SetupStep.current(input: true, access: true, connected: false) == .pairing)
+        assert(SetupStep.current(input: true, access: true, connected: true) == .complete)
+        assert(SetupStep.input.permissionAction(retry: false, inputUndecided: true) == .requestInput)
+        assert(SetupStep.input.permissionAction(retry: false, inputUndecided: false) == .settings("Privacy_ListenEvent"))
+        assert(SetupStep.input.permissionAction(retry: true, inputUndecided: true) == .settings("Privacy_ListenEvent"))
+        assert(SetupStep.accessibility.permissionAction(retry: false, inputUndecided: false) == .requestAccessibility)
+        assert(SetupStep.accessibility.permissionAction(retry: true, inputUndecided: false) == .settings("Privacy_Accessibility"))
+        for step in [SetupStep.pairing, .complete] {
+            assert(step.permissionAction(retry: false, inputUndecided: true) == nil)
+        }
+        try testSingleMapping()
+        testPostingLifecycle()
         testDirectMapping()
         testLongPressKeepsHeld()
         testShortcuts()
         testLearning()
         testGameBrickPhysicalKeys()
         testDeviceReconnection()
+        testDeviceMatching()
+        try testSecondDevice()
         try testMigration()
         testReports()
         testDoubao()
         try testDoubaoActivityArchive()
-        testDoubaoAutomaticSync()
-        try testDoubaoAutomaticMigration()
-        print("GameBrick control, reconnect, migration, reports and Doubao tests passed")
+        print("GameBrick and simulated keypad: matching, control, reconnect, migration, reports and IME tests passed")
+    }
+
+    static func testSingleMapping() throws {
+        let suite = "GameBrickTest-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var profile = Profile()
+        let enter = Shortcut(key: 36)
+        let space = Shortcut(key: 49)
+        let command = Shortcut(key: 54, flags: 0x100000)
+        let chord = Shortcut(key: 40, flags: 0x120000)
+        profile.bindings[0].shortcut = enter
+        profile.bindings[1].shortcut = space
+        profile.bindings[2].shortcut = chord
+        assert(profile.inputMethod == nil && profile.ready)
+        profile.inputMethod = DoubaoShortcuts.method
+        profile.voiceMethods = ["微信输入法": ["A": command], "待选择": ["B": enter]]
+        profile.doubaoAutomatic = ["A": enter, "B": space]
+        defaults.set(try JSONEncoder().encode(profile), forKey: "gamebrick-profile-v6")
+        var saved = Profile.load(from: defaults)
+        let original = saved
+        let preview = DoubaoShortcuts.resolve(["asrLongPressShortcutKeyCode": 63,
+                                               "asrLongPressShortcutModifierFlags": 0x800000])
+        assert(DeviceDefinition.gameBrick.voiceMappings(preview) == ["A": DoubaoShortcuts.fn])
+        assert(Profile.load(from: defaults) == original)
+        saved.applyVoiceShortcuts([:], using: .wechat)
+        saved.applyVoiceShortcuts(["A": Shortcut(key: 256), "↑": enter], using: .wechat)
+        assert(saved == original)
+        saved.applyVoiceShortcuts(DeviceDefinition.gameBrick.voiceMappings(preview), using: .doubao)
+        assert(saved.bindings[0].shortcut == DoubaoShortcuts.fn && saved.bindings[1].shortcut == space)
+        assert(saved.boundIME == .doubao && saved.doubaoAutomatic == nil)
+        assert(saved.bindings.dropFirst() == original.bindings.dropFirst())
+        saved.applyVoiceShortcuts(["B": command], using: .wechat)
+        assert(saved.bindings[0].shortcut == DoubaoShortcuts.fn && saved.bindings[1].shortcut == command)
+        assert(saved.boundIME == .wechat)
+        saved.bindings[0].shortcut = chord
+        defaults.set(try JSONEncoder().encode(saved), forKey: "gamebrick-profile-v6")
+        saved = Profile.load(from: defaults)
+        assert(saved.bindings[0].shortcut == chord && saved.bindings[1].shortcut == command)
+        assert(saved.boundIME == .wechat)
+        assert(saved.voiceMethods == original.voiceMethods)
+        assert(saved.bindings.dropFirst(2) == original.bindings.dropFirst(2))
+        var held = ControllerState()
+        let first = saved.bindings[1]
+        assert(held.input(usage: 5, down: true, profile: saved) == [.shortcut(first, true)])
+        saved.learnUsage(9, for: "B")
+        assert(held.input(usage: 5, down: false, profile: saved) == [.shortcut(first, false)])
+        assert(held.pressed.isEmpty && held.reset().isEmpty)
+    }
+
+    static func testPostingLifecycle() {
+        var profile = Profile()
+        let option = Shortcut(key: 61, flags: 0x80000)
+        profile.bindings[0].shortcut = option
+        profile.bindings[1].shortcut = option
+        var state = ControllerState()
+        var pending = ShortcutPostingState()
+        func transitions(_ events: [Output]) -> [UInt64] {
+            events.compactMap { event in
+                guard case .shortcut(let binding, let down) = event, let value = binding.shortcut else { return nil }
+                return pending.transition(value, id: binding.id, down: down)?.rawValue
+            }
+        }
+        for usage: UInt32 in [4, 5] {
+            let key = profile.resolveInput(HIDKey(usage: usage == 4 ? 40 : 44))
+            assert(transitions(state.input(usage: key.usage, down: true, profile: profile)) ==
+                   (usage == 4 ? [option.postingFlags.rawValue] : []))
+        }
+        assert(transitions(state.reset()) == [0])
+        assert(transitions(state.reset()).isEmpty)
+        assert(transitions(state.input(usage: 4, down: false, profile: profile)).isEmpty)
+        assert(transitions(state.input(usage: 4, down: true, profile: profile)) == [option.postingFlags.rawValue])
+        assert(transitions(state.input(usage: 4, down: false, profile: profile)) == [0])
+        var output = ShortcutPostingState()
+        let right = Shortcut(key: 54, flags: 0x100000)
+        let left = Shortcut(key: 55, flags: 0x100000)
+        let key = Shortcut(key: 40, flags: 0x20000)
+        assert(output.transition(right, id: "A", down: true) == right.postingFlags)
+        assert(output.transition(right, id: "B", down: true) == nil)
+        assert(output.transition(right, id: "A", down: false) == nil)
+        assert(output.transition(left, id: "↑", down: true)?.rawValue == 0x100018)
+        assert(output.transition(key, id: "↓", down: true)?.rawValue == 0x120018)
+        assert(output.transition(key, id: "↓", down: false)?.rawValue == 0x120018)
+        assert(output.transition(left, id: "↑", down: false) == right.postingFlags)
+        assert(output.transition(right, id: "B", down: false)?.rawValue == 0)
+        assert(output.transition(right, id: "A", down: false) == nil)
+        assert(output.transition(DoubaoShortcuts.fn, id: "A", down: true)?.rawValue == 0x800000)
+        assert(output.transition(DoubaoShortcuts.fn, id: "A", down: false)?.rawValue == 0)
     }
 
     static func testDirectMapping() {
@@ -130,20 +236,121 @@ import CoreGraphics
         var state = ControllerState()
         for (actual, expected) in [(UInt8(40), UInt32(4)), (44, 5)] {
             let down = report.update([2, 0, 0, actual, 0, 0, 0, 0, 0], reportID: 2)!
-            let key = profile.resolveGameBrickInput(HIDKey(usage: down.down[0]))
+            let key = profile.resolveInput(HIDKey(usage: down.down[0]))
             assert(key == HIDKey(usage: expected))
             _ = state.input(usage: key.usage, down: true, profile: profile)
             assert(state.pressed == [key])
             let up = report.update([2, 0, 0, 0, 0, 0, 0, 0, 0], reportID: 2)!
-            let released = profile.resolveGameBrickInput(HIDKey(usage: up.up[0]))
+            let released = profile.resolveInput(HIDKey(usage: up.up[0]))
             _ = state.input(usage: released.usage, down: false, profile: profile)
             assert(state.pressed.isEmpty)
         }
-        assert(profile.resolveGameBrickInput(HIDKey(usage: 4)) == HIDKey(usage: 4))
+        assert(profile.resolveInput(HIDKey(usage: 4)) == HIDKey(usage: 4))
         profile.learnUsage(40, for: "↑")
-        assert(profile.resolveGameBrickInput(HIDKey(usage: 40)) == HIDKey(usage: 40))
+        assert(profile.resolveInput(HIDKey(usage: 40)) == HIDKey(usage: 40))
         profile.learnUsage(6, for: "B")
-        assert(profile.resolveGameBrickInput(HIDKey(usage: 44)) == HIDKey(usage: 44))
+        assert(profile.resolveInput(HIDKey(usage: 44)) == HIDKey(usage: 44))
+    }
+
+    static func testDeviceMatching() {
+        func match(_ name: String, builtIn: Bool = false, transport: String = "Bluetooth",
+                   page: UInt32 = 1, usage: UInt32 = 6) -> DeviceDefinition? {
+            let identity = DeviceIdentity(name: name, transport: transport, vendorID: nil,
+                                          productID: nil, serial: nil)
+            return DeviceRegistry.production.match(identity, builtIn: builtIn, page: page, usage: usage)
+        }
+        assert(match("IINE-keyboard") == .gameBrick)
+        assert(match("GameBrick", transport: "BLE") == .gameBrick)
+        assert(match("L1162", transport: "USB") == .gameBrick)
+        assert(match("IINE-keyboard", builtIn: true) == nil)
+        assert(match("IINE-keyboard", transport: "Virtual") == nil)
+        assert(match("IINE-mouse", usage: 2) == nil)
+        assert(match("L1161", page: 12) == nil)
+        assert(match("Keyboard") == nil)
+        let unknownName = DeviceIdentity(name: "Keyboard", transport: "USB", vendorID: 0x4353,
+                                         productID: 0x9b09, serial: nil)
+        assert(DeviceRegistry.production.match(unknownName, builtIn: false, page: 1, usage: 6) == .gameBrick)
+
+        var stream = DeviceInput()
+        let down = stream.changes([0, 0, 40, 0, 0, 0, 0, 0], reportID: 0, for: .gameBrick)
+        assert(down.count == 1 && down[0].key == HIDKey(usage: 40) && down[0].value == 1)
+        assert(stream.accept(down[0].key, value: 1, now: 1))
+        assert(!stream.accept(down[0].key, value: 1, now: 1.01))
+        assert(!stream.accept(down[0].key, value: 1, now: 2))
+        let up = stream.changes([UInt8](repeating: 0, count: 8), reportID: 0, for: .gameBrick)
+        assert(up.count == 1 && up[0].key == down[0].key && up[0].value == 0)
+        assert(stream.accept(up[0].key, value: 0, now: 3) && stream.held.isEmpty)
+    }
+
+    static func testSecondDevice() throws {
+        // Test fixture only. Different key count, voice positions, HID page and report policy.
+        let pad = DeviceDefinition(
+            id: "test-pad", title: "Test Pad", vendorID: 0xFFFF, productID: 0xFF01,
+            buttons: [
+                .init(id: "X", name: "操作", key: HIDKey(page: 12, usage: 40)),
+                .init(id: "T", name: "切换", key: HIDKey(usage: 23), voice: .toggle),
+                .init(id: "P", name: "按住", key: HIDKey(usage: 19),
+                      alternate: HIDKey(usage: 68), voice: .longPress)
+            ])
+        let registry = DeviceRegistry(devices: [.gameBrick, pad])
+        let identity = DeviceIdentity(name: "Test Pad", transport: "USB", vendorID: pad.vendorID,
+                                      productID: pad.productID, serial: "123")
+        assert(DeviceRegistry.production.match(identity, builtIn: false, page: 1, usage: 6) == nil)
+        let device = registry.match(identity, builtIn: false, page: 1, usage: 6)!
+        assert(device == pad && device.layout == .list && device.voiceIDs == ["T", "P"])
+        assert(registry.definition(for: identity) == pad)
+        let candidate = DeviceCandidate(registryID: 200, identity: identity, supported: true, external: true)
+        assert(DeviceSelection.reconnect(from: [candidate], last: identity) == 200)
+        var stream = DeviceInput()
+        assert(stream.changes([0, 0, 40, 0, 0, 0, 0, 0], reportID: 0, for: device).isEmpty)
+
+        let suite = "VoiceKeyTest-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var brick = Profile()
+        brick.bindings[0].shortcut = DoubaoShortcuts.fn
+        brick.save(to: defaults)
+        assert(defaults.data(forKey: "gamebrick-profile-v6") != nil)
+        defaults.set(Data(#"{"bindings":[{"id":"A","shortcut":{"key":49,"flags":0}}]}"#.utf8),
+                     forKey: "gamebrick-profile-v5")
+        var profile = Profile.load(for: device, from: defaults)
+        assert(profile.valid && !profile.ready && profile.bindings.map(\.id) == ["X", "T", "P"])
+        let direct = Shortcut(key: 49)
+        profile.bindings[0].shortcut = direct
+        assert(profile.ready && profile.boundIME == nil)
+        let preview = DoubaoShortcuts(longPress: .init(key: 36), toggle: DoubaoShortcuts.fn, disabled: false)
+        let choices = device.voiceMappings(preview)
+        assert(choices == ["P": Shortcut(key: 36), "T": DoubaoShortcuts.fn])
+        profile.applyVoiceShortcuts(choices, using: .doubao)
+        assert(profile.boundIME == .doubao)
+        profile.applyVoiceShortcuts(["X": DoubaoShortcuts.fn, "A": direct], using: .wechat)
+        assert(profile.boundIME == .doubao && profile.bindings[0].shortcut == direct)
+        profile.applyVoiceShortcuts(["T": DoubaoShortcuts.rightOption], using: .wechat)
+        assert(profile.boundIME == .wechat && profile.bindings[1].shortcut == DoubaoShortcuts.rightOption)
+        assert(profile.bindings[2].shortcut == Shortcut(key: 36))
+        profile.save(to: defaults)
+        assert(Profile.load(for: device, from: defaults) == profile)
+        assert(Profile.load(from: defaults) == brick)
+
+        var state = ControllerState()
+        for key in [40, 44] as [UInt32] {
+            assert(state.input(usage: key, down: true, profile: profile).isEmpty)
+        }
+        let x = profile.bindings[0], p = profile.bindings[2]
+        assert(state.input(usage: 40, page: 12, down: true, profile: profile) == [.shortcut(x, true)])
+        assert(state.input(usage: 68, down: true, profile: profile) == [.shortcut(p, true)])
+        assert(state.input(usage: 68, down: true, profile: profile).isEmpty)
+        assert(state.input(usage: 40, page: 12, down: false, profile: profile) == [.shortcut(x, false)])
+        assert(state.reset() == [.shortcut(p, false)])
+        assert(state.reset().isEmpty && state.pressed.isEmpty)
+        assert(state.input(usage: 68, down: true, profile: profile) == [.shortcut(p, true)])
+        assert(state.input(usage: 68, down: false, profile: profile) == [.shortcut(p, false)])
+        profile.learnUsage(68, for: "X")
+        assert(profile.resolveInput(HIDKey(usage: 68)) == HIDKey(usage: 68))
+        profile.bindings.removeLast()
+        assert(!profile.valid)
+        profile.save(to: defaults)
+        assert(Profile.load(for: device, from: defaults).ready)
     }
 
     static func testDeviceReconnection() {
@@ -244,17 +451,10 @@ import CoreGraphics
         assert(p5.bindings[3].shortcut == Shortcut(key: 20))
         assert(p5.voiceMethods?["微信输入法"]?["A"] == Shortcut(key: 59, flags: 0x40000))
         assert(p5.voiceMethods?["微信输入法"]?["B"] == DoubaoShortcuts.rightOption)
-        p5.selectInputMethod("其他输入法")
+        let originalKeys = p5.bindings
+        p5.applyVoiceShortcuts(["A": Shortcut(key: 49)], using: .wechat)
         assert(p5.bindings[0].shortcut == Shortcut(key: 49))
-        assert(p5.bindings[1].shortcut == Shortcut(key: 48))
-        p5.bindings[0].shortcut = Shortcut(key: 55, flags: 0x100000)
-        p5.selectInputMethod("豆包输入法", doubao: .resolve([:]))
-        assert(p5.bindings[0].shortcut == DoubaoShortcuts.fn)
-        p5.bindings[1].shortcut = nil
-        p5.selectInputMethod("其他输入法")
-        assert(p5.bindings[0].shortcut == Shortcut(key: 55, flags: 0x100000))
-        p5.selectInputMethod("豆包输入法", doubao: .resolve([:]))
-        assert(p5.bindings[1].shortcut == nil && p5.bindings[2].shortcut == Shortcut(key: 18))
+        assert(p5.bindings.dropFirst() == originalKeys.dropFirst())
         let data = try JSONEncoder().encode(p5)
         let decoded = try JSONDecoder().decode(Profile.self, from: data)
         assert(decoded == p5)
@@ -282,8 +482,7 @@ import CoreGraphics
 
     static func testDoubao() {
         let defaults = DoubaoShortcuts.resolve([:])
-        assert(defaults.a == DoubaoShortcuts.fn)
-        assert(defaults.b == DoubaoShortcuts.rightOption && !defaults.disabled)
+        assert(DeviceDefinition.gameBrick.voiceMappings(defaults).isEmpty && !defaults.disabled)
         let current = DoubaoShortcuts.resolve([
             "isStartASRShortcutEnable": true,
             "isGloableASRShortcutEnable": false,
@@ -294,8 +493,8 @@ import CoreGraphics
             "asrShortcutModifierFlags": 0,
             "asrShortcutKeyDisplay": "rightoption"
         ])
-        assert(current.a == DoubaoShortcuts.fn)
-        assert(current.b == nil)
+        assert(current.longPress == DoubaoShortcuts.fn)
+        assert(current.toggle == nil)
         assert(!current.disabled)
         assert(DoubaoShortcuts.displayShortcut("rightoption") == DoubaoShortcuts.rightOption)
         assert(!DoubaoShortcuts.resolve([
@@ -309,42 +508,38 @@ import CoreGraphics
             "asrShortcutKeyCode": 61
         ]
         let custom = DoubaoShortcuts.resolve(values)
-        assert(custom.a == Shortcut(key: 54, flags: 0x100000))
-        assert(custom.b == Shortcut(key: 49, flags: 0x100000))
+        assert(custom.longPress == Shortcut(key: 54, flags: 0x100000))
+        assert(custom.toggle == Shortcut(key: 49, flags: 0x100000))
         let raw = DoubaoShortcuts.resolve([
             "asrLongPressShortcutKeyCode": 49,
             "asrLongPressShortcutModifierFlags": 0x40000
         ])
-        assert(raw.a == Shortcut(key: 49, flags: 0x40000))
+        assert(raw.longPress == Shortcut(key: 49, flags: 0x40000))
         let modifier = DoubaoShortcuts.resolve([
             "asrLongPressShortcutKeyCode": 63,
             "asrLongPressShortcutModifierFlags": 0
         ])
-        assert(modifier.a == DoubaoShortcuts.fn)
+        assert(modifier.longPress == DoubaoShortcuts.fn)
         let unset = DoubaoShortcuts.resolve([
             "asrLongPressShortcutKeyDisplay": "未设置",
             "asrShortcutKeyCode": -1
         ])
-        assert(unset.a == nil && unset.b == nil && !unset.disabled)
+        assert(unset.longPress == nil && unset.toggle == nil && !unset.disabled)
         let off = DoubaoShortcuts.resolve([
             "isStartASRShortcutEnable": false,
             "isGloableASRShortcutEnable": false
         ])
-        assert(off.a == nil && off.b == nil && off.disabled)
+        assert(off.longPress == nil && off.toggle == nil && off.disabled)
         var profile = Profile()
         profile.bindings[2].shortcut = Shortcut(key: 49)
-        profile.selectInputMethod("豆包输入法", doubao: custom)
-        assert(profile.bindings[0].shortcut == custom.a && profile.bindings[1].shortcut == custom.b)
-        profile.bindings[1].shortcut = Shortcut(key: 47)
-        profile.selectInputMethod("微信输入法")
-        assert(profile.bindings[0].shortcut == nil && profile.bindings[1].shortcut == nil)
-        profile.selectInputMethod("豆包输入法", doubao: defaults)
-        assert(profile.bindings[1].shortcut == Shortcut(key: 47))
+        profile.applyVoiceShortcuts(DeviceDefinition.gameBrick.voiceMappings(custom), using: .doubao)
+        assert(profile.bindings[0].shortcut == custom.longPress && profile.bindings[1].shortcut == custom.toggle)
+        let before = profile
+        profile.applyVoiceShortcuts(DeviceDefinition.gameBrick.voiceMappings(off), using: .doubao)
+        assert(profile == before)
+        profile.applyVoiceShortcuts(DeviceDefinition.gameBrick.voiceMappings(current), using: .doubao)
+        assert(profile.bindings[0].shortcut == current.longPress && profile.bindings[1].shortcut == custom.toggle)
         assert(profile.bindings[2].shortcut == Shortcut(key: 49))
-        profile.selectInputMethod("微信输入法")
-        profile.selectInputMethod("豆包输入法", doubao: off)
-        assert(profile.bindings[0].shortcut == nil)
-        assert(profile.bindings[1].shortcut == Shortcut(key: 47))
     }
 
     static func testDoubaoActivityArchive() throws {
@@ -377,83 +572,12 @@ import CoreGraphics
             return
         }
         let resolved = DoubaoShortcuts.resolve(settings)
-        assert(resolved.a == Shortcut(key: 11, flags: 0xC0000))
-        assert(resolved.b == Shortcut(key: 45, flags: 0xC0000))
+        assert(resolved.longPress == Shortcut(key: 11, flags: 0xC0000))
+        assert(resolved.toggle == Shortcut(key: 45, flags: 0xC0000))
         assert(!resolved.disabled)
         let plain = try PropertyListSerialization.data(
             fromPropertyList: ["asrShortcutKeyCode": 61], format: .binary, options: 0)
         assert(DoubaoShortcuts.settings(fromActivityData: plain)?["asrShortcutKeyCode"] as? Int == 61)
     }
 
-    static func testDoubaoAutomaticSync() {
-        var profile = Profile()
-        profile.selectInputMethod("豆包输入法", doubao: .resolve([:]))
-        assert(profile.bindings[0].shortcut == DoubaoShortcuts.fn)
-        assert(profile.bindings[1].shortcut == DoubaoShortcuts.rightOption)
-
-        let changed = DoubaoShortcuts.resolve([
-            "asrLongPressShortcutKeyDisplay": "⌃⌥B",
-            "asrShortcutKeyDisplay": "⌃⌥N"
-        ])
-        assert(changed.a == Shortcut(key: 11, flags: 0xC0000))
-        assert(changed.b == Shortcut(key: 45, flags: 0xC0000))
-        profile.syncDoubaoIfAutomatic(changed)
-        assert(profile.bindings[0].shortcut == changed.a)
-        assert(profile.bindings[1].shortcut == changed.b)
-        profile.syncDoubaoIfAutomatic(.resolve(["asrLongPressShortcutKeyCode": -1, "asrShortcutKeyCode": -1]))
-        assert(profile.bindings[0].shortcut == changed.a && profile.bindings[1].shortcut == changed.b)
-
-        profile.bindings[0].shortcut = Shortcut(key: 0, flags: 0)
-        profile.syncDoubaoIfAutomatic(.resolve([:]))
-        assert(profile.bindings[0].shortcut == Shortcut(key: 0, flags: 0))
-
-        var other = Profile()
-        other.selectInputMethod("微信输入法")
-        other.syncDoubaoIfAutomatic(changed)
-        assert(other.bindings[0].shortcut == nil)
-    }
-
-    static func testDoubaoAutomaticMigration() throws {
-        let suite = "VoiceKeyControlTest-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        var legacy = Profile()
-        legacy.inputMethod = DoubaoShortcuts.method
-        legacy.bindings[0].shortcut = DoubaoShortcuts.fn
-        legacy.bindings[1].shortcut = DoubaoShortcuts.rightOption
-        defaults.set(try JSONEncoder().encode(legacy), forKey: Profile.storageKey)
-
-        var loaded = Profile.load(from: defaults)
-        let changed = DoubaoShortcuts.resolve([
-            "asrLongPressShortcutKeyDisplay": "⌃⌥B",
-            "asrShortcutKeyDisplay": "⌃⌥N"
-        ])
-        loaded.syncDoubaoIfAutomatic(changed)
-        assert(loaded.bindings[0].shortcut == changed.a)
-        assert(loaded.bindings[1].shortcut == changed.b)
-        defaults.removePersistentDomain(forName: suite)
-
-        var manual = loaded
-        manual.bindings[0].shortcut = Shortcut(key: 0)
-        let next = DoubaoShortcuts.resolve([
-            "asrLongPressShortcutKeyDisplay": "⌘K",
-            "asrShortcutKeyDisplay": "⌘L"
-        ])
-        manual.syncDoubaoIfAutomatic(next)
-        assert(manual.bindings[0].shortcut == Shortcut(key: 0))
-        assert(manual.bindings[1].shortcut == next.b)
-
-        var bothManual = Profile()
-        bothManual.inputMethod = DoubaoShortcuts.method
-        bothManual.bindings[0].shortcut = Shortcut(key: 0)
-        bothManual.bindings[1].shortcut = Shortcut(key: 1)
-        bothManual.syncDoubaoIfAutomatic(next)
-        assert(bothManual.bindings[0].shortcut == Shortcut(key: 0))
-        assert(bothManual.bindings[1].shortcut == Shortcut(key: 1))
-
-        var selected = Profile()
-        selected.voiceMethods = [DoubaoShortcuts.method: DoubaoShortcuts.legacyAutomatic]
-        selected.selectInputMethod(DoubaoShortcuts.method, doubao: changed)
-        assert(selected.bindings[0].shortcut == changed.a)
-        assert(selected.bindings[1].shortcut == changed.b)
-    }
 }
