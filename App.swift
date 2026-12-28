@@ -232,7 +232,6 @@ struct Dashboard: View {
             if let id = editingShortcut,
                let index = model.profile.bindings.firstIndex(where: { $0.id == id }) {
                 ShortcutEditor(name: model.profile.bindings[index].name,
-                               forWeChat: false,
                                shortcut: $model.profile.bindings[index].shortcut,
                                reserved: model.profile.boundIME == nil ? [] : model.profile.otherVoiceKeys(id))
             }
@@ -304,23 +303,19 @@ struct Dashboard: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 if !model.profile.device.voiceIDs.isEmpty {
-                    Text("输入法").foregroundStyle(muted)
-                    Text(model.profile.boundIME?.rawValue ?? "未绑定").fontWeight(.semibold)
-                        .padding(.horizontal, 10).padding(.vertical, 5)
-                        .background(Color.white.opacity(0.75), in: Capsule())
-                    if model.profile.device.layout == .gameBrick && model.profile.boundIME != nil {
-                        Text("A 按住  ·  B 点按").font(.callout).foregroundStyle(muted)
+                    Button {
+                        choosingIME = true
+                    } label: {
+                        HStack(spacing: 8) {
+                            Text(model.profile.boundIME?.rawValue ?? "选择输入法")
+                            Image(systemName: "chevron.down").font(.caption)
+                        }
                     }
-                }
-                if model.wantsLive {
+                    .buttonStyle(KeyActionStyle(primary: model.profile.boundIME == nil))
+                    .disabled(model.learning != nil)
+                } else if model.wantsLive {
                     Button("暂停并编辑") { model.setMappingEnabled(false) }
                         .buttonStyle(KeyActionStyle(quiet: true))
-                } else if !model.profile.device.voiceIDs.isEmpty {
-                    Button { choosingIME = true } label: {
-                        Text(model.profile.boundIME == nil ? "选择输入法" : "更换输入法")
-                    }
-                    .buttonStyle(KeyActionStyle(primary: !model.profile.ready))
-                    .disabled(!model.canEditMappings)
                 }
                 Spacer()
             }
@@ -328,9 +323,6 @@ struct Dashboard: View {
                 Label("两个语音按键用了同一快捷键，请分别设置长按和点按。", systemImage: "exclamationmark.circle").foregroundStyle(red)
             } else if !model.voiceHint.isEmpty {
                 Label(model.voiceHint, systemImage: "text.cursor").foregroundStyle(muted)
-            } else if model.profile.boundIME != nil {
-                Text("切到输入框后按手柄。首按无效时，请核对输入法的全局语音设置。")
-                    .font(.callout).foregroundStyle(muted)
             }
             MappingCanvas(
                 layout: model.profile.device.layout,
@@ -363,8 +355,8 @@ struct Dashboard: View {
             } else if !model.isConnected {
                 Button("连接手柄") { page = .setup }
                     .buttonStyle(KeyActionStyle())
-            } else if !model.profile.ready {
-                Label(model.profile.device.voiceIDs.isEmpty ? "点「录制」自定义按键" : "选择输入法，或点「录制」自定义按键", systemImage: "keyboard")
+            } else if !model.profile.ready && model.profile.device.voiceIDs.isEmpty {
+                Label("点「录制」自定义按键", systemImage: "keyboard")
             }
         }
         .padding(.top, 17)
@@ -494,14 +486,6 @@ private struct DeviceSidebar: View {
     }
 }
 
-private struct MappingAnchorKey: PreferenceKey {
-    static var defaultValue: [String: Anchor<CGRect>] = [:]
-
-    static func reduce(value: inout [String: Anchor<CGRect>], nextValue: () -> [String: Anchor<CGRect>]) {
-        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
-    }
-}
-
 private struct MappingCanvas: View {
     let layout: DeviceDefinition.Layout
     let bindings: [KeyMapping]
@@ -553,7 +537,6 @@ private struct MappingCanvas: View {
                     onSimulate: onSimulate
                 )
                 .frame(width: layout.modelWidth, height: layout.modelHeight)
-                .anchorPreference(key: MappingAnchorKey.self, value: .bounds) { ["shell": $0] }
                 .position(x: proxy.size.width / 2, y: layout.modelCenterY)
                 .zIndex(1)
 
@@ -564,16 +547,9 @@ private struct MappingCanvas: View {
                         .zIndex(2)
                 }
             }
-            .overlayPreferenceValue(MappingAnchorKey.self) { value in
-                GeometryReader { _ in
-                    MappingLines(
-                        proxy: proxy,
-                        anchors: value,
-                        bindings: bindings,
-                        pressed: pressed,
-                        selectedKey: selectedKey
-                    )
-                }.allowsHitTesting(false)
+            .overlay {
+                MappingLines(layout: layout, bindings: bindings, pressed: pressed, selectedKey: selectedKey)
+                    .allowsHitTesting(false)
             }
         }
     }
@@ -625,8 +601,7 @@ private struct MappingLayout {
 }
 
 private struct MappingLines: View {
-    let proxy: GeometryProxy
-    let anchors: [String: Anchor<CGRect>]
+    let layout: MappingLayout
     let bindings: [KeyMapping]
     let pressed: Set<HIDKey>
     let selectedKey: String
@@ -634,68 +609,29 @@ private struct MappingLines: View {
     var body: some View {
         Canvas { context, _ in
             for binding in bindings {
-                guard let sourceAnchor = anchors["key:\(binding.id)"],
-                      let targetAnchor = anchors["row:\(binding.id)"] else { continue }
-                let source = proxy[sourceAnchor]
-                let target = proxy[targetAnchor]
-                let start: CGPoint
-                let end: CGPoint
-                let horizontal: Bool
-                if target.maxX < source.minX {
-                    start = CGPoint(x: source.minX - 2, y: source.midY)
-                    end = CGPoint(x: target.maxX + 9, y: target.midY)
-                    horizontal = true
-                } else if target.minX > source.maxX {
-                    start = CGPoint(x: source.maxX + 2, y: source.midY)
-                    end = CGPoint(x: target.minX - 9, y: target.midY)
-                    horizontal = true
-                } else if target.maxY < source.minY {
-                    start = CGPoint(x: source.midX, y: source.minY - 2)
-                    end = CGPoint(x: target.midX, y: target.maxY + 9)
-                    horizontal = false
-                } else if target.minY > source.maxY {
-                    start = CGPoint(x: source.midX, y: source.maxY + 2)
-                    end = CGPoint(x: target.midX, y: target.minY - 9)
-                    horizontal = false
-                } else {
-                    start = CGPoint(x: source.midX, y: source.midY)
-                    end = CGPoint(x: target.midX, y: target.midY)
-                    horizontal = true
-                }
-                // Route direction keys behind the shell rather than across the D-pad.
-                let distance = horizontal ? abs(end.x - start.x) : abs(end.y - start.y)
-                let bend = max(24, min(72, distance * 0.46))
+                let row = layout.position(for: binding.id)
+                let isAction = binding.id == "A" || binding.id == "B"
+                let side: CGFloat = isAction ? 1 : -1
+                // Keep direction lines in row order so they never cross the D-pad.
+                let portX = isAction
+                    ? layout.width / 2 + 90
+                    : (layout.width - layout.modelWidth) / 2 - 3
+                let rowX = row.x - side * (layout.cardWidth / 2 + 5)
+                let portY = isAction ? row.y : layout.controlsCenterY + (row.y - layout.controlsCenterY) * 0.74
+                let start = CGPoint(x: portX, y: portY)
+                let end = CGPoint(x: rowX, y: row.y)
+                let bend = (end.x - start.x) / 2
                 let active = pressed.contains(binding.hid)
                 let selected = selectedKey == binding.id
                 let color = active ? red : (selected ? red.opacity(0.68) : muted.opacity(0.78))
 
                 var path = Path()
                 path.move(to: start)
-                if horizontal {
-                    let direction: CGFloat = end.x >= start.x ? 1 : -1
-                    path.addCurve(
-                        to: end,
-                        control1: CGPoint(x: start.x + direction * bend, y: start.y),
-                        control2: CGPoint(x: end.x - direction * bend, y: end.y)
-                    )
-                } else {
-                    let direction: CGFloat = end.y >= start.y ? 1 : -1
-                    path.addCurve(
-                        to: end,
-                        control1: CGPoint(x: start.x, y: start.y + direction * bend),
-                        control2: CGPoint(x: end.x, y: end.y - direction * bend)
-                    )
-                }
-                if let shell = anchors["shell"], target.maxX < source.minX {
-                    let edge = proxy[shell].minX - 3
-                    let port = CGPoint(x: edge, y: end.y + (start.y - end.y) * 0.22)
-                    var line = Path()
-                    line.move(to: end)
-                    line.addLine(to: port)
-                    context.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: active ? 2.4 : 1.4, lineCap: .round))
-                    context.fill(Path(ellipseIn: CGRect(x: port.x - 2, y: port.y - 2, width: 4, height: 4)), with: .color(color))
-                    continue
-                }
+                path.addCurve(
+                    to: end,
+                    control1: CGPoint(x: start.x + bend, y: start.y),
+                    control2: CGPoint(x: end.x - bend, y: end.y)
+                )
                 context.stroke(
                     path,
                     with: .color(color),
@@ -791,7 +727,6 @@ private struct MappingRow: View {
         }
         .contentShape(Rectangle())
         .simultaneousGesture(TapGesture().onEnded(onSelect))
-        .anchorPreference(key: MappingAnchorKey.self, value: .bounds) { ["row:\(binding.id)": $0] }
     }
 }
 
@@ -838,7 +773,6 @@ private struct ControllerDiagram: View {
                     Circle().strokeBorder(Color(white: 0.37), lineWidth: 1).frame(width: 15, height: 15)
                     ForEach(["↑", "↓", "←", "→"], id: \.self) { id in
                         arrowKey(id)
-                            .anchorPreference(key: MappingAnchorKey.self, value: .bounds) { ["key:\(id)": $0] }
                             .position(
                                 x: id == "←" ? 19 : id == "→" ? 97 : 58,
                                 y: id == "↑" ? 19 : id == "↓" ? 97 : 58
@@ -910,7 +844,6 @@ private struct ControllerDiagram: View {
             .frame(width: 54, height: 53)
             .contentShape(Rectangle())
             .gesture(pressGesture(id))
-            .anchorPreference(key: MappingAnchorKey.self, value: .bounds) { ["key:\(id)": $0] }
             Text(id)
                 .font(.system(size: 12, weight: .heavy, design: .monospaced))
                 .foregroundStyle(Color(red: 0.92, green: 0.37, blue: 0.29))
@@ -1279,40 +1212,51 @@ struct InputMethodBinding: View {
     @ObservedObject var model: Model
     @Environment(\.dismiss) private var dismiss
     @State var source: BoundIME
-    @State private var preview: DoubaoShortcuts?
-    @State private var wechatKey: String?
-    @State var targetKey: String
-    @State private var selected = Set<String>()
+    @State private var problem: String?
+    @State private var recorded: Shortcut?
+    let targetKey: String
+
+    private var wechatConflict: Bool {
+        guard let recorded else { return false }
+        return model.profile.otherVoiceKeys(targetKey).contains(recorded)
+    }
 
     private var startOnConfirm: Bool {
         !model.profile.ready && model.permissionsReady && model.isConnected
     }
 
-    private func suggestions(_ snapshot: DoubaoShortcuts) -> [String: Shortcut] {
-        var keys = model.profile.device.voiceMappings(snapshot)
-        for id in model.profile.device.voiceIDs where keys[id] == nil {
-            switch model.profile.voiceRole(id) {
-            case .toggle: keys[id] = snapshot.savedToggle
-            case .longPress: keys[id] = snapshot.savedLong
-            case nil: break
-            }
+    private func confirmDoubao() {
+        let snapshot = DoubaoShortcuts.read()
+        let device = model.profile.device
+        let keys = device.voiceMappings(snapshot)
+        if let missing = device.voiceIDs.first(where: { keys[$0]?.valid != true }) {
+            let mode = model.profile.voiceRole(missing) == .longPress ? "按住说话" : "点按启停"
+            problem = snapshot.isDisabled(model.profile.voiceRole(missing))
+                ? "请先在豆包中开启「\(mode)」，再点确认。"
+                : "未读到「\(mode)」快捷键，请在豆包中设置后再试。"
+            return
         }
-        return keys
+        guard Set(keys.values).count == keys.count else {
+            problem = "请在豆包中为按住说话和点按启停设置不同快捷键。"
+            return
+        }
+        apply(keys)
     }
 
-    private func conflicts(_ keys: [String: Shortcut]) -> Bool {
-        let values = model.profile.device.voiceIDs.compactMap { id in
-            selected.contains(id) ? keys[id] : current(id)
+    private func apply(_ keys: [String: Shortcut]) {
+        let resume = model.wantsLive
+        if model.wantsLive { model.setMappingEnabled(false) }
+        guard model.canEditMappings else {
+            problem = "请结束校准后重试。"
+            return
         }
-        return Set(values).count != values.count
-    }
-
-    private func voiceLabel(_ id: String) -> String {
-        switch model.profile.voiceRole(id) {
-        case .longPress: return "\(id) · 按住说话"
-        case .toggle: return "\(id) · 点按启停"
-        case nil: return id
+        model.applyVoiceShortcuts(keys, using: source, enable: startOnConfirm)
+        guard model.profile.boundIME == source, keys.allSatisfy({ current($0.key) == $0.value }) else {
+            problem = "绑定失败，请检查快捷键后重试。"
+            return
         }
+        if resume && !model.wantsLive { model.setMappingEnabled(true) }
+        dismiss()
     }
 
     private func current(_ id: String) -> Shortcut? {
@@ -1320,158 +1264,96 @@ struct InputMethodBinding: View {
     }
 
     var body: some View {
-        if let id = wechatKey {
-            ShortcutEditor(name: voiceLabel(id), forWeChat: true, startOnConfirm: startOnConfirm, shortcut: Binding(
-                get: { current(id) },
-                set: { if let value = $0 { model.applyVoiceShortcuts([id: value], using: .wechat, enable: startOnConfirm) } }
-            ), reserved: model.profile.otherVoiceKeys(id))
-        } else {
-            VStack(alignment: .leading, spacing: 18) {
-                if let preview {
-                    let mappings = suggestions(preview)
-                    Text("确认豆包语音按键").font(.title3.bold())
-                    Text("快捷键可能来自旧记录，请与豆包核对。未勾选的键保留当前设置。")
-                        .font(.callout).foregroundStyle(muted)
-                    VStack(spacing: 8) {
-                        ForEach(model.profile.device.voiceIDs, id: \.self) { id in
-                            let value = mappings[id]
-                            let checked = selected.contains(id)
-                            Button {
-                                if checked { selected.remove(id) } else { selected.insert(id) }
-                            } label: {
-                                HStack(spacing: 12) {
-                                    Image(systemName: checked ? "checkmark.circle.fill" : "circle")
-                                        .foregroundStyle(checked ? red : muted)
-                                    Text(voiceLabel(id)).fontWeight(.semibold)
-                                    Spacer()
-                                    Text(value?.title ?? "未读取到").fontWeight(.medium)
-                                    if preview.isDisabled(model.profile.voiceRole(id)) {
-                                        Text("核对开关").font(.caption).foregroundStyle(red)
-                                    }
-                                }
-                                .padding(14).background(.white.opacity(0.8), in: RoundedRectangle(cornerRadius: 12))
-                                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(checked ? red.opacity(0.6) : hairline))
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(value == nil)
+        VStack(alignment: .leading, spacing: 18) {
+            Text("选择输入法").font(.title3.bold())
+            HStack(spacing: 12) {
+                ForEach(BoundIME.allCases, id: \.self) { method in
+                    Button {
+                        source = method
+                        problem = nil
+                    } label: {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Image(systemName: method == .doubao ? "waveform" : "message.fill")
+                                Spacer()
+                                Image(systemName: source == method ? "checkmark.circle.fill" : "circle")
+                            }.foregroundStyle(source == method ? red : muted)
+                            Text(method.rawValue).font(.headline)
+                            Text(method == .doubao ? "读取语音快捷键" : "手动录制快捷键")
+                                .font(.caption).foregroundStyle(muted)
                         }
-                    }
-                    if conflicts(mappings) {
-                        Text("长按和点按需要不同的快捷键，请返回手动录制。").foregroundStyle(red)
-                    }
-                    HStack {
-                        Button("返回") { self.preview = nil }.buttonStyle(KeyActionStyle(quiet: true))
-                        Spacer()
-                        Button("取消") { dismiss() }.buttonStyle(KeyActionStyle(quiet: true))
-                        Button(startOnConfirm ? "绑定并启用" : "确认绑定") {
-                            model.applyVoiceShortcuts(mappings.filter { selected.contains($0.key) }, using: .doubao, enable: startOnConfirm)
-                            dismiss()
-                        }
-                        .buttonStyle(KeyActionStyle(primary: true))
-                        .disabled(selected.isEmpty || conflicts(mappings) || !model.canEditMappings)
-                    }
-                } else {
-                    Text("选择语音输入法").font(.title3.bold())
-                    if model.profile.device.layout == .gameBrick {
-                        Text("按住 A 说话，松开结束。点 B 开始，再点一次结束。")
-                            .foregroundStyle(muted)
-                    }
-                    HStack(spacing: 12) {
-                        ForEach(BoundIME.allCases, id: \.self) { method in
-                            Button { source = method } label: {
-                                VStack(alignment: .leading, spacing: 8) {
-                                    HStack {
-                                        Image(systemName: method == .doubao ? "waveform" : "message.fill")
-                                        Spacer()
-                                        Image(systemName: source == method ? "checkmark.circle.fill" : "circle")
-                                    }.foregroundStyle(source == method ? red : muted)
-                                    Text(method.rawValue).font(.headline)
-                                    Text(method == .doubao ? "读取语音快捷键" : "手动录制快捷键")
-                                        .font(.caption).foregroundStyle(muted)
-                                }
-                                .padding(14).frame(maxWidth: .infinity, alignment: .leading)
-                                .background(source == method ? red.opacity(0.06) : Color.white.opacity(0.8),
-                                            in: RoundedRectangle(cornerRadius: 14))
-                                .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(source == method ? red : hairline))
-                            }.buttonStyle(.plain)
-                            .accessibilityAddTraits(source == method ? .isSelected : [])
-                        }
-                    }
-                    if source == .wechat {
-                        HStack {
-                            ForEach(model.profile.device.voiceIDs, id: \.self) { id in
-                                Button(voiceLabel(id)) { targetKey = id }
-                                    .buttonStyle(KeyActionStyle(primary: targetKey == id))
-                            }
-                        }
-                        Text("请按微信实际支持的模式分别录制，两个按键需使用不同快捷键。")
-                            .font(.callout).foregroundStyle(muted)
-                    }
-                    HStack {
-                        Button(model.profile.ready ? "取消" : "自定义按键") { dismiss() }.buttonStyle(KeyActionStyle())
-                        if model.profile.boundIME != nil {
-                            Button("解除绑定") {
-                                guard model.canEditMappings else { return }
-                                model.profile.inputMethod = nil
-                                dismiss()
-                            }.buttonStyle(KeyActionStyle())
-                            .help("保留当前快捷键")
-                        }
-                        Spacer()
-                        switch source {
-                        case .doubao:
-                            Button("查看语音按键") {
-                                let snapshot = DoubaoShortcuts.read()
-                                selected = Set(model.profile.device.voiceMappings(snapshot).keys)
-                                preview = snapshot
-                            }.buttonStyle(KeyActionStyle(primary: true))
-                        case .wechat:
-                            Button("录制微信语音键") { wechatKey = targetKey }
-                                .buttonStyle(KeyActionStyle(primary: true))
-                        }
-                    }
+                        .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                        .background(source == method ? red.opacity(0.06) : Color.white.opacity(0.8),
+                                    in: RoundedRectangle(cornerRadius: 14))
+                        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(source == method ? red : hairline))
+                    }.buttonStyle(.plain)
+                    .accessibilityAddTraits(source == method ? .isSelected : [])
                 }
             }
-            .padding(24)
-            .frame(width: 500)
-            .background(paper)
-            .foregroundStyle(ink)
-            .preferredColorScheme(.light)
+            if source == .wechat {
+                HStack {
+                    Text("微信语音快捷键")
+                    Spacer()
+                    Menu(recorded?.title ?? "请按下快捷键") {
+                        ForEach([63, 61, 54, 62, 60] as [UInt16], id: \.self) { key in
+                            if let flags = Shortcut.modifierFlag(for: key) {
+                                let value = Shortcut(key: key, flags: flags)
+                                Button(value.title) { recorded = value }
+                            }
+                        }
+                    }.frame(width: 190)
+                }
+                .modifier(ShortcutCapture(candidate: $recorded))
+                if wechatConflict {
+                    Text("另一颗语音键已使用这个快捷键，请换一个。").foregroundStyle(red)
+                }
+            }
+            if let problem {
+                Text(problem).foregroundStyle(red)
+            }
+            HStack {
+                Button("取消") { dismiss() }.buttonStyle(KeyActionStyle())
+                if model.profile.boundIME != nil {
+                    Button("解除绑定") {
+                        if model.wantsLive { model.setMappingEnabled(false) }
+                        guard model.canEditMappings else { return }
+                        model.profile.inputMethod = nil
+                        dismiss()
+                    }.buttonStyle(KeyActionStyle())
+                    .help("保留当前快捷键")
+                }
+                Spacer()
+                Button("确认") {
+                    switch source {
+                    case .doubao: confirmDoubao()
+                    case .wechat:
+                        if let recorded { apply([targetKey: recorded]) }
+                    }
+                }.buttonStyle(KeyActionStyle(primary: true))
+                .disabled(source == .wechat && (recorded == nil || wechatConflict))
+            }
         }
+        .padding(24)
+        .frame(width: 500)
+        .background(paper)
+        .foregroundStyle(ink)
+        .preferredColorScheme(.light)
     }
 }
 
 // Capture only while the configuration sheet is open and this app has focus.
 struct ShortcutEditor: View {
     let name: String
-    let forWeChat: Bool
-    var startOnConfirm = false
     @SwiftUI.Binding var shortcut: Shortcut?
     var reserved: Set<Shortcut> = []
     @Environment(\.dismiss) private var dismiss
-    @State private var monitor: Any?
     @State private var candidate: Shortcut?
-    @State private var modifierCandidate: Shortcut?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(forWeChat ? "微信输入法 · \(name) 键" : "为「\(name)」录制快捷键").font(.system(size: 18, weight: .semibold))
-            Text(forWeChat ? "当前：\(shortcut?.title ?? "未设置")。选择微信语音快捷键，或按下组合键。" : "按下组合键，或单独按下并松开一个修饰键。")
+            Text("为「\(name)」录制快捷键").font(.system(size: 18, weight: .semibold))
+            Text("按下组合键，或单独按下并松开一个修饰键。")
                 .fixedSize(horizontal: false, vertical: true)
-            if forWeChat {
-                HStack(spacing: 8) {
-                    ForEach([63, 61, 54, 62, 60] as [UInt16], id: \.self) { key in
-                        if let flags = Shortcut.modifierFlag(for: key) {
-                            let value = Shortcut(key: key, flags: flags)
-                            Button(value.title) {
-                                modifierCandidate = nil
-                                candidate = value
-                            }
-                            .buttonStyle(KeyActionStyle(primary: candidate == value))
-                        }
-                    }
-                }
-            }
             Text(candidate?.title ?? "等待按键…")
                 .font(.system(size: 28, weight: .semibold, design: .rounded))
                 .frame(maxWidth: .infinity, minHeight: 85)
@@ -1480,7 +1362,7 @@ struct ShortcutEditor: View {
                 Text("另一颗语音键已使用这个快捷键，请换一个。").foregroundStyle(red)
             }
             HStack {
-                if !forWeChat && shortcut != nil {
+                if shortcut != nil {
                     Button("清除快捷键") {
                         shortcut = nil
                         dismiss()
@@ -1489,7 +1371,7 @@ struct ShortcutEditor: View {
                 }
                 Spacer()
                 Button("取消") { dismiss() }.buttonStyle(KeyActionStyle(quiet: true))
-                Button(forWeChat ? (startOnConfirm ? "绑定并启用" : "确认绑定") : "保存") {
+                Button("保存") {
                     shortcut = candidate
                     dismiss()
                 }
@@ -1501,9 +1383,19 @@ struct ShortcutEditor: View {
         .background(paper)
         .foregroundStyle(ink)
         .preferredColorScheme(.light)
-        .frame(width: forWeChat ? 590 : 440)
-        .onAppear {
-            candidate = forWeChat ? nil : shortcut
+        .frame(width: 440)
+        .onAppear { candidate = shortcut }
+        .modifier(ShortcutCapture(candidate: $candidate))
+    }
+}
+
+private struct ShortcutCapture: ViewModifier {
+    @SwiftUI.Binding var candidate: Shortcut?
+    @State private var monitor: Any?
+    @State private var modifierCandidate: Shortcut?
+
+    func body(content: Content) -> some View {
+        content.onAppear {
             monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { event in
                 guard NSApp.isActive, let window = NSApp.keyWindow,
                       event.window == nil || event.window === window else { return event }
