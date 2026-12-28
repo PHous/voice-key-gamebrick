@@ -82,13 +82,100 @@ struct HIDKey: Codable, Hashable {
     }
 }
 
+/// A single press can launch one local action. Keyboard chords keep their own
+/// down/up lifecycle in KeyMapping, including release when a device disconnects.
+struct ButtonAction: Codable, Equatable {
+    enum Kind: String, Codable {
+        case openURL, openApp, runShortcut
+    }
+
+    let type: Kind
+    let target: String
+
+    enum Assistant: String, CaseIterable {
+        case dot = "ChatGPT Dot"
+        case chatGPT = "ChatGPT"
+        case claude = "Claude"
+        case gemini = "Gemini"
+
+        var action: ButtonAction {
+            let url: String
+            switch self {
+            case .dot: url = "https://chatgpt.com/dots"
+            case .chatGPT: url = "https://chatgpt.com/"
+            case .claude: url = "https://claude.ai/"
+            case .gemini: url = "https://gemini.google.com/"
+            }
+            return ButtonAction(type: .openURL, target: url)
+        }
+    }
+
+    var assistant: Assistant? { Assistant.allCases.first { $0.action == self } }
+
+    var webURL: URL? {
+        guard type == .openURL, !target.contains("\\"),
+              let parts = URLComponents(string: target, encodingInvalidCharacters: false),
+              parts.scheme?.lowercased() == "https", let host = parts.host, !host.isEmpty,
+              parts.user == nil, parts.password == nil,
+              parts.port.map({ (1...65535).contains($0) }) ?? true else { return nil }
+        return parts.url
+    }
+
+    var valid: Bool {
+        guard !target.isEmpty, target == target.trimmingCharacters(in: .whitespacesAndNewlines),
+              target.rangeOfCharacter(from: .controlCharacters) == nil else { return false }
+        switch type {
+        case .openURL: return webURL != nil
+        case .openApp: return target.hasPrefix("/") && target.hasSuffix(".app")
+        case .runShortcut: return !target.hasPrefix("-")
+        }
+    }
+
+    var title: String {
+        switch type {
+        case .openURL: return assistant?.rawValue ?? webURL?.host ?? "网页"
+        case .openApp: return URL(fileURLWithPath: target).deletingPathExtension().lastPathComponent
+        case .runShortcut: return target
+        }
+    }
+
+    // No shell, option flags, command substitutions or inherited input.
+    var shortcutArguments: [String]? {
+        guard type == .runShortcut, valid else { return nil }
+        return ["run", target]
+    }
+}
+
 struct KeyMapping: Codable, Identifiable, Equatable {
     let id: String
     var usage: UInt32
     var name: String
     var shortcut: Shortcut?
+    var action: ButtonAction? = nil
+    var assigned: Bool { shortcut != nil || action != nil }
+    var title: String? { action?.title ?? shortcut?.title }
+
+    mutating func clearAssignment() {
+        action = nil
+        shortcut = nil
+    }
+
     var page: UInt32? = nil
     var hid: HIDKey { HIDKey(page: page ?? 7, usage: usage) }
+}
+
+// Older profiles omit action. A newer, unknown action must disable only its
+// own slot, without losing the rest of the profile on the next save.
+extension KeyMapping {
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        id = try fields.decode(String.self, forKey: .id)
+        usage = try fields.decode(UInt32.self, forKey: .usage)
+        name = try fields.decode(String.self, forKey: .name)
+        page = try fields.decodeIfPresent(UInt32.self, forKey: .page)
+        shortcut = try fields.decodeIfPresent(Shortcut.self, forKey: .shortcut)
+        action = try? fields.decode(ButtonAction.self, forKey: .action)
+    }
 }
 
 struct DeviceIdentity: Codable, Hashable {
@@ -361,6 +448,13 @@ struct Profile: Codable, Equatable {
         if let data = defaults.data(forKey: device.storageKey),
            var profile = try? JSONDecoder().decode(Profile.self, from: data) {
             profile.device = device
+            // A broken destination must not discard working voice keys or calibration.
+            for i in profile.bindings.indices {
+                let key = profile.bindings[i]
+                if key.shortcut != nil || profile.voiceRole(key.id) != nil || key.action?.valid == false {
+                    profile.bindings[i].action = nil
+                }
+            }
             if profile.valid { return profile }
         }
         if device == .gameBrick {
@@ -394,14 +488,17 @@ struct Profile: Codable, Equatable {
         !bindings.isEmpty && bindings.count == device.buttons.count &&
         Set(bindings.map(\.id)) == Set(device.buttons.map(\.id)) &&
         Set(bindings.map(\.hid)).count == bindings.count && bindings.allSatisfy {
-            $0.hid.page != 0 && $0.usage != 0 && !$0.name.trimmingCharacters(in: .whitespaces).isEmpty && ($0.shortcut?.valid ?? true)
+            $0.hid.page != 0 && $0.usage != 0 && !$0.name.trimmingCharacters(in: .whitespaces).isEmpty &&
+            ($0.shortcut?.valid ?? true) &&
+            ($0.action == nil || ($0.action?.valid == true && $0.shortcut == nil && voiceRole($0.id) == nil))
         }
     }
-    var ready: Bool { valid && !voiceConflict && bindings.contains { $0.shortcut != nil } }
+    var ready: Bool { valid && !voiceConflict && bindings.contains { $0.assigned } }
 }
 
 enum Output: Equatable {
     case shortcut(KeyMapping, Bool)
+    case launch(ButtonAction)
 }
 
 struct ShortcutPostingState {
@@ -430,7 +527,7 @@ struct ControllerState {
     var lastEntry: String?
     private var active: [HIDKey: KeyMapping] = [:]
 
-    mutating func input(usage: UInt32, page: UInt32 = 7, down: Bool, profile: Profile) -> [Output] {
+    mutating func input(usage: UInt32, page: UInt32 = 7, down: Bool, profile: Profile, allowActions: Bool = false) -> [Output] {
         let key = profile.resolveInput(HIDKey(page: page, usage: usage))
         if !down {
             pressed.remove(key)
@@ -440,6 +537,11 @@ struct ControllerState {
         guard let binding = profile.bindings.first(where: { $0.hid == key }) else { return [] }
         guard pressed.insert(key).inserted else { return [] }
         lastEntry = binding.name
+        if let action = binding.action {
+            guard allowActions, profile.voiceRole(binding.id) == nil,
+                  binding.shortcut == nil, action.valid else { return [] }
+            return [.launch(action)]
+        }
         guard binding.shortcut != nil else { return [] }
         active[key] = binding
         return [.shortcut(binding, true)]

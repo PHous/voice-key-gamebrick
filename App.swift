@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 import Darwin
 
 private let paper = Color(red: 0.95, green: 0.94, blue: 0.90)
@@ -231,9 +232,13 @@ struct Dashboard: View {
         .sheet(isPresented: Binding(get: { editingShortcut != nil }, set: { if !$0 { editingShortcut = nil } })) {
             if let id = editingShortcut,
                let index = model.profile.bindings.firstIndex(where: { $0.id == id }) {
-                ShortcutEditor(name: model.profile.bindings[index].name,
-                               shortcut: $model.profile.bindings[index].shortcut,
-                               reserved: model.profile.boundIME == nil ? [] : model.profile.otherVoiceKeys(id))
+                if model.profile.voiceRole(id) != nil {
+                    ShortcutEditor(name: model.profile.bindings[index].name,
+                                   shortcut: $model.profile.bindings[index].shortcut,
+                                   reserved: model.profile.boundIME == nil ? [] : model.profile.otherVoiceKeys(id))
+                } else {
+                    ActionEditor(binding: $model.profile.bindings[index])
+                }
             }
         }
         .sheet(isPresented: $choosingIME) {
@@ -321,11 +326,14 @@ struct Dashboard: View {
             }
             if model.profile.voiceConflict {
                 Label("两个语音按键用了同一快捷键，请分别设置长按和点按。", systemImage: "exclamationmark.circle").foregroundStyle(red)
+            } else if !model.actionError.isEmpty {
+                Label(model.actionError, systemImage: "exclamationmark.circle").foregroundStyle(red)
             } else if !model.voiceHint.isEmpty {
                 Label(model.voiceHint, systemImage: "text.cursor").foregroundStyle(muted)
             }
             MappingCanvas(
                 layout: model.profile.device.layout,
+                voiceIDs: model.profile.device.voiceIDs,
                 bindings: model.profile.bindings,
                 pressed: model.pressed,
                 selectedKey: $selectedKey,
@@ -335,7 +343,7 @@ struct Dashboard: View {
                 onEditShortcut: { editingShortcut = $0 },
                 onClearShortcut: { id in
                     guard let index = model.profile.bindings.firstIndex(where: { $0.id == id }) else { return }
-                    model.profile.bindings[index].shortcut = nil
+                    model.profile.bindings[index].clearAssignment()
                 }
             )
             .frame(height: 370)
@@ -356,7 +364,7 @@ struct Dashboard: View {
                 Button("连接手柄") { page = .setup }
                     .buttonStyle(KeyActionStyle())
             } else if !model.profile.ready && model.profile.device.voiceIDs.isEmpty {
-                Label("点「录制」自定义按键", systemImage: "keyboard")
+                Label("点「设置动作」自定义按键", systemImage: "keyboard")
             }
         }
         .padding(.top, 17)
@@ -488,6 +496,7 @@ private struct DeviceSidebar: View {
 
 private struct MappingCanvas: View {
     let layout: DeviceDefinition.Layout
+    let voiceIDs: [String]
     let bindings: [KeyMapping]
     let pressed: Set<HIDKey>
     @Binding var selectedKey: String
@@ -500,6 +509,7 @@ private struct MappingCanvas: View {
     private func row(_ binding: KeyMapping) -> some View {
         MappingRow(
             binding: binding,
+            voice: voiceIDs.contains(binding.id),
             selected: selectedKey == binding.id,
             pressed: pressed.contains(binding.hid),
             editable: editable,
@@ -658,6 +668,8 @@ private struct MappingEditStyle: ButtonStyle {
 
 private struct MappingRow: View {
     let binding: KeyMapping
+    let voice: Bool
+    private var prompt: String { voice ? "录制" : "设置动作" }
     let selected: Bool
     let pressed: Bool
     let editable: Bool
@@ -693,10 +705,10 @@ private struct MappingRow: View {
             .help(editable ? "修改按键名称" : "先暂停映射再编辑")
 
             Button(action: onEditShortcut) {
-                Text(binding.shortcut?.title ?? (editable ? "录制" : "未设置"))
+                Text(binding.title ?? (editable ? prompt : "未设置"))
                     .minimumScaleFactor(0.78)
-                    .font(.system(size: 12, weight: binding.shortcut == nil ? .medium : .semibold))
-                    .foregroundStyle(binding.shortcut == nil ? muted : ink)
+                    .font(.system(size: 12, weight: binding.assigned ? .semibold : .medium))
+                    .foregroundStyle(binding.assigned ? ink : muted)
                     .lineLimit(1)
                     .frame(width: 102, height: 28)
                     .background(Color.white.opacity(0.62), in: RoundedRectangle(cornerRadius: 6))
@@ -704,11 +716,11 @@ private struct MappingRow: View {
             }
             .buttonStyle(MappingEditStyle())
             .disabled(!editable)
-            .help(editable ? "录制快捷键" : "先暂停映射再修改")
-            .accessibilityLabel("\(binding.name)，\(binding.shortcut?.title ?? "录制快捷键")")
+            .help(editable ? (voice ? "录制快捷键" : "选择 AI 助手、网页、应用、快捷指令或快捷键") : "先暂停映射再修改")
+            .accessibilityLabel("\(binding.name)，\(binding.title ?? prompt)")
             .contextMenu {
-                if binding.shortcut != nil && editable {
-                    Button("清除快捷键", role: .destructive, action: onClear)
+                if binding.assigned && editable {
+                    Button(voice ? "清除快捷键" : "清除动作", role: .destructive, action: onClear)
                 }
             }
         }
@@ -1422,6 +1434,136 @@ private struct ShortcutCapture: ViewModifier {
         .onDisappear {
             if let monitor { NSEvent.removeMonitor(monitor) }
             monitor = nil
+        }
+    }
+}
+
+private struct ActionEditor: View {
+    private enum Tab: String, CaseIterable {
+        case assistant = "AI 助手", web = "网页", app = "应用", workflow = "快捷指令", keyboard = "快捷键"
+    }
+
+    @Binding var binding: KeyMapping
+    @Environment(\.dismiss) private var dismiss
+    @State private var tab: Tab = .assistant
+    @State private var assistant: ButtonAction.Assistant = .dot
+    @State private var address = ""
+    @State private var appPath = ""
+    @State private var workflow = ""
+    @State private var chord: Shortcut?
+
+    init(binding: Binding<KeyMapping>) {
+        _binding = binding
+        let key = binding.wrappedValue
+        if let action = key.action {
+            switch action.type {
+            case .openURL:
+                if let preset = action.assistant {
+                    _assistant = State(initialValue: preset)
+                } else {
+                    _tab = State(initialValue: .web)
+                    _address = State(initialValue: action.target)
+                }
+            case .openApp:
+                _tab = State(initialValue: .app)
+                _appPath = State(initialValue: action.target)
+            case .runShortcut:
+                _tab = State(initialValue: .workflow)
+                _workflow = State(initialValue: action.target)
+            }
+        } else if let shortcut = key.shortcut {
+            _tab = State(initialValue: .keyboard)
+            _chord = State(initialValue: shortcut)
+        }
+    }
+
+    private var action: ButtonAction? {
+        switch tab {
+        case .assistant: return assistant.action
+        case .web: return ButtonAction(type: .openURL, target: address.trimmingCharacters(in: .whitespacesAndNewlines))
+        case .app: return ButtonAction(type: .openApp, target: appPath)
+        case .workflow: return ButtonAction(type: .runShortcut, target: workflow.trimmingCharacters(in: .whitespacesAndNewlines))
+        case .keyboard: return nil
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text("\(binding.id)  ·  \(binding.name)").font(.system(size: 18, weight: .semibold)).lineLimit(1)
+            Picker("动作类型", selection: $tab) {
+                ForEach(Tab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented).labelsHidden()
+
+            VStack(alignment: .leading, spacing: 10) {
+                fields
+            }
+            .frame(maxWidth: .infinity, minHeight: 106, alignment: .leading)
+            HStack {
+                if binding.assigned {
+                    Button("清除动作") {
+                        binding.clearAssignment()
+                        dismiss()
+                    }.buttonStyle(KeyActionStyle())
+                }
+                Spacer()
+                Button("取消") { dismiss() }.buttonStyle(KeyActionStyle(quiet: true))
+                Button("保存") {
+                    var updated = binding
+                    updated.action = action
+                    updated.shortcut = tab == .keyboard ? chord : nil
+                    binding = updated
+                    dismiss()
+                }
+                .buttonStyle(KeyActionStyle(primary: true))
+                .disabled(tab == .keyboard ? chord?.valid != true : action?.valid != true)
+            }
+        }
+        .padding(24)
+        .frame(width: 510)
+        .background(paper)
+        .foregroundStyle(ink)
+        .preferredColorScheme(.light)
+    }
+
+    @ViewBuilder private var fields: some View {
+        switch tab {
+        case .assistant:
+            Picker("打开", selection: $assistant) {
+                ForEach(ButtonAction.Assistant.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            Text(verbatim: assistant.action.target).foregroundStyle(muted)
+            Text(assistant == .dot ? "进入 Dot 后，点电话按钮开始通话。首次使用可能需要登录或设置 Dot。" : "使用默认浏览器打开。登录后，点输入框即可使用语音键。")
+                .fixedSize(horizontal: false, vertical: true)
+        case .web:
+            TextField("https://example.com", text: $address)
+            Text("粘贴助手或对话的 HTTPS 地址，不能包含账号密码。")
+                .foregroundStyle(!address.isEmpty && action?.valid != true ? red : muted)
+        case .app:
+            Button("选择应用…") {
+                let panel = NSOpenPanel()
+                panel.allowedContentTypes = [.applicationBundle]
+                panel.directoryURL = URL(fileURLWithPath: "/Applications")
+                panel.canChooseDirectories = false
+                panel.allowsMultipleSelection = false
+                if panel.runModal() == .OK, let url = panel.url { appPath = url.path }
+            }.buttonStyle(KeyActionStyle())
+            Text(appPath.isEmpty ? "按下手柄按键时，打开或切换到所选应用。" : appPath)
+                .lineLimit(2).truncationMode(.middle).foregroundStyle(muted)
+        case .workflow:
+            TextField("快捷指令的完整名称或标识符", text: $workflow)
+            Text("按下即运行。请先在「快捷指令」中检查内容和权限，只绑定你信任的指令。")
+                .foregroundStyle(muted).fixedSize(horizontal: false, vertical: true)
+            if !workflow.isEmpty && action?.valid != true {
+                Text("请输入有效名称，不能以 - 开头。").foregroundStyle(red)
+            }
+        case .keyboard:
+            Text("按下组合键，或单独按下并松开一个修饰键。")
+            Text(chord?.title ?? "等待按键…")
+                .font(.system(size: 24, weight: .semibold, design: .rounded))
+                .frame(maxWidth: .infinity, minHeight: 60)
+                .background(Color.white.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+                .modifier(ShortcutCapture(candidate: $chord))
         }
     }
 }

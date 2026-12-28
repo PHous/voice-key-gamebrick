@@ -4,6 +4,7 @@ import CoreGraphics
 @main struct ControlTest {
     static func main() throws {
         testVoiceDispatch()
+        try testActions()
         for connected in [false, true] {
             for access in [false, true] {
                 assert(SetupStep.current(input: false, access: access, connected: connected) == .input)
@@ -35,6 +36,70 @@ import CoreGraphics
         testDoubao()
         try testDoubaoActivityArchive()
         print("GameBrick and simulated keypad: matching, control, reconnect, migration, reports and IME tests passed")
+    }
+
+    static func testActions() throws {
+        let suite = "GameBrickActions-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let dot = ButtonAction.Assistant.dot.action
+        assert(dot.webURL?.absoluteString == "https://chatgpt.com/dots")
+        for assistant in ButtonAction.Assistant.allCases {
+            assert(assistant.action.valid && assistant.action.assistant == assistant)
+        }
+        for target in ["", "not a url", "file:///a", "javascript:alert(1)", "http://example.org/",
+                       "https://", "https://a:b@example.org", "https://example.org:99999",
+                       "https://example.org\n", "https://example.org\\@example.com"] {
+            assert(!ButtonAction(type: .openURL, target: target).valid, target)
+        }
+        let web = ButtonAction(type: .openURL, target: "https://example.org/agent?q=private")
+        assert(web.valid && web.title == "example.org")
+        let app = ButtonAction(type: .openApp, target: "/Applications/Test Assistant.app")
+        assert(app.valid && app.title == "Test Assistant")
+        assert(!ButtonAction(type: .openApp, target: "/bin/sh").valid)
+        assert(!ButtonAction(type: .openApp, target: "Relative.app").valid)
+        let workflow = ButtonAction(type: .runShortcut, target: "My workflow & $(date)")
+        assert(workflow.shortcutArguments == ["run", workflow.target])
+        for name in ["", " ", "--help", "-i", "name\nother"] {
+            assert(ButtonAction(type: .runShortcut, target: name).shortcutArguments == nil)
+        }
+        var profile = Profile()
+        profile.bindings[2].action = dot
+        assert(profile.ready && profile.bindings[2].title == "ChatGPT Dot")
+        var state = ControllerState()
+        let up = profile.bindings[2].usage
+        assert(state.input(usage: up, down: true, profile: profile).isEmpty)
+        assert(state.input(usage: up, down: false, profile: profile).isEmpty)
+        for (offset, action) in [dot, web, app, workflow].enumerated() {
+            let index = offset + 2
+            profile.bindings[index].action = action
+            let usage = profile.bindings[index].usage
+            assert(state.input(usage: usage, down: true, profile: profile, allowActions: true) == [.launch(action)])
+            assert(state.input(usage: usage, down: true, profile: profile, allowActions: true).isEmpty)
+            assert(state.input(usage: usage, down: false, profile: profile, allowActions: true).isEmpty)
+            assert(state.input(usage: usage, down: true, profile: profile, allowActions: true) == [.launch(action)])
+            assert(state.reset().isEmpty && state.pressed.isEmpty)
+        }
+        profile.bindings[0].action = dot
+        assert(!profile.valid && state.input(usage: 4, down: true, profile: profile, allowActions: true).isEmpty)
+        profile.bindings[0].clearAssignment()
+        profile.applyVoiceShortcuts(["A": DoubaoShortcuts.fn, "B": DoubaoShortcuts.rightOption], using: .doubao)
+        profile.learnUsage(90, for: "↑")
+        profile.save(to: defaults)
+        assert(Profile.load(from: defaults) == profile)
+        var corrupted = profile
+        corrupted.bindings[2].action = ButtonAction(type: .openURL, target: "file:///tmp/test")
+        corrupted.bindings[3].shortcut = Shortcut(key: 36)
+        assert(!corrupted.ready)
+        let data = try JSONEncoder().encode(corrupted)
+        let future = String(decoding: data, as: UTF8.self).replacingOccurrences(of: "openApp", with: "unknown")
+        defaults.set(Data(future.utf8), forKey: profile.device.storageKey)
+        let restored = Profile.load(from: defaults)
+        assert(restored.ready && restored.bindings.prefix(2) == profile.bindings.prefix(2))
+        assert(!restored.bindings[2].assigned && restored.bindings[2].usage == 90)
+        assert(restored.bindings[3].shortcut == Shortcut(key: 36) && restored.bindings[3].action == nil)
+        assert(!restored.bindings[4].assigned && restored.bindings[5].action == workflow)
+        print("动作预设、网址校验、快捷指令参数、按键去重、预览隔离与配置兼容测试通过")
     }
 
     static func testSingleMapping() throws {

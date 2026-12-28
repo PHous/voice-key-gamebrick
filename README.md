@@ -2,7 +2,7 @@
 
 把良值 GameBrick 变成 Mac 上的语音输入按钮。按住 A 说话，松开让输入法把文字写进光标所在的位置。发送前，你可以先改几个字。
 
-Voice Key 把手柄的六个按键映射成快捷键。麦克风负责收音，输入法负责识别和上屏。用 Mac 内置麦克风也能试，支架和外接麦克风都可选。
+A、B 控制语音输入，四个方向键可以分别打开 AI 助手、网页、应用，运行 macOS 快捷指令，或发送键盘快捷键。麦克风负责收音，输入法负责识别和上屏。用 Mac 内置麦克风也能试，支架和外接麦克风都可选。
 
 ## 从源码运行
 
@@ -29,6 +29,20 @@ open .build
 - 在 Voice Key 主界面按 A/B 只显示按键反馈。切换到目标应用，点选空白输入框，直接按手柄。如果第一次无效，先对比实体键盘的同一快捷键，再检查输入法的全局语音开关。应用不会向输入框写入占位文字。
 - 断开后会自动查找已选手柄。多台手柄无法区分或序列号冲突时，请在左栏手动选择。若配对到鼠标模式，请按配对向导切回键盘模式。
 
+## 设置方向键动作
+
+以「↑ 打开 ChatGPT Dot」为例，暂停映射，点 ↑ 旁边的「设置动作」（已有绑定时点当前动作），选「AI 助手 → ChatGPT Dot」，保存并启用映射。按一下实体 ↑，默认浏览器会打开 [Dot](https://chatgpt.com/dots)。第一次可能要登录、选择工作区或设置 Dot。看到输入框后可以点入并用 A/B 听写，实时通话请在 Dot 页面点电话按钮并按提示授权。打开网页不会自动开麦、发送或挂断。
+
+| 类型 | 如何设置 |
+| --- | --- |
+| AI 助手 | 从 ChatGPT Dot、ChatGPT、Claude、Gemini 中选择。入口和登录状态由对应服务决定。 |
+| 网页 | 粘贴完整的 HTTPS 链接，例如自己的 Agent 或指定对话。请勿放入密钥、口令或临时登录链接。 |
+| 应用 | 选择本机的 .app。移动或删除应用后需要重新绑定。 |
+| 快捷指令 | 填入「快捷指令」中已有的完整名称或标识符。只绑定自己检查并试过的指令，按键会直接运行其操作。若有重名，请使用标识符。 |
+| 快捷键 | 按下组合键录制，沿用原来的按下和松开行为。 |
+
+设置保存在本机。原有快捷键、按键名称和校准继续生效。可点名称改名，右键点动作清除。暂停时的手柄反馈和界面模拟不启动动作。网页、应用和快捷指令每次按下只触发一次，长按不重复，同名指令运行时不会再次启动。暂停映射不会撤销已经交给系统的操作。
+
 ## 社区版与 Agent 安装
 
 在 Mac 上安装 Python 3 后运行 `./community.sh`。脚本会编译源码包中的代码，检查双架构、签名和磁盘镜像，在临时用户目录测试安装，再把 DMG、源码、安装脚本及校验清单放入 `.build/community/` 下的新目录。社区版使用独立标识 `local.voicekey.gamebrick.community`，采用临时签名，未经 Apple 公证。详见 [安装说明](COMMUNITY.txt)。
@@ -41,7 +55,17 @@ shasum -a 256 -c SHA256SUMS && /bin/sh ./install-community.sh
 
 ## 开发与测试
 
-基于 0.4.11（build 21）。App.swift 是界面和启动入口，Model.swift 负责设备与权限，Control.swift 处理按键和映射。新增手柄时参考 Devices/GameBrick.swift，在 DeviceDefinition.swift 注册设备，通过 DeviceInput.swift 解析报告。Installation.swift 管理安装路径与版本校验。ControlTest.swift 单独编译，覆盖快捷键、断线重连、配置迁移、报告解析及豆包快捷键同步。
+当前版本 0.5.0（build 22）。App.swift 是界面和启动入口，Model.swift 负责设备与权限，Control.swift 处理按键和映射。新增手柄时参考 Devices/GameBrick.swift，在 DeviceDefinition.swift 注册设备，通过 DeviceInput.swift 解析报告。Installation.swift 管理安装路径与版本校验。ControlTest.swift 单独编译，覆盖快捷键、断线重连、配置迁移、报告解析及豆包快捷键同步。
+
+### 新增动作
+
+新增网页助手时，在 Control.swift 的 `ButtonAction.Assistant` 中添加名称和固定 HTTPS 地址即可，编辑器会自动列出。无需修改设备报告或按键编号。每个非语音按键在原有配置里保存 `shortcut` 或 `action` 之一，后者的存储示例如下（仅说明本地结构，暂不提供配置文件导入）。
+
+```json
+{"type":"openURL","target":"https://chatgpt.com/dots"}
+```
+
+另外两个类型为 `openApp`（应用绝对路径）和 `runShortcut`（名称或标识符）。如需扩展类型，请在 `ButtonAction` 中定义校验和展示规则，在 App.swift 的 `ActionEditor` 中收集参数，在 Model.swift 的 `launch` 中处理运行和失败提示，并补充 ControlTest.swift 回归用例。仅启用映射的实体按键可以触发 `Output.launch`。快捷指令通过固定的系统程序接收独立参数，不能把用户输入拼进 shell。
 
 实机检查时，分别试一次短按、长按和按住时断开连接，确认快捷键及时释放。重新连接后检查按键映射是否恢复。
 

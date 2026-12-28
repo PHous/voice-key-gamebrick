@@ -247,6 +247,8 @@ private final class HIDSenderBridge {
     private var nextManagerAttempt: TimeInterval = 0
     private var pulse = [String: DispatchWorkItem]()
     @Published var voiceHint = ""
+    @Published private(set) var actionError = ""
+    private var runningShortcuts = Set<String>()
     private var lastSwitch = ProcessInfo.processInfo.systemUptime
 
     private var activeMissingTicks = 0
@@ -663,7 +665,7 @@ private final class HIDSenderBridge {
             return
         }
         guard profile.ready else {
-            status = "请先为至少一颗按键设置快捷键"
+            status = "请先为至少一颗按键设置动作或快捷键"
             return
         }
         wantsLive = true
@@ -818,7 +820,8 @@ private final class HIDSenderBridge {
             }
             return
         }
-        dispatch(state.input(usage: usage, page: page, down: value != 0, profile: profile))
+        dispatch(state.input(usage: usage, page: page, down: value != 0,
+                             profile: profile, allowActions: mappingActive && wantsLive && permissionsReady))
         sync()
     }
 
@@ -877,6 +880,7 @@ private final class HIDSenderBridge {
 
     func profileChanged() {
         guard mode != .live else { return }
+        actionError = ""
         if !profile.ready { wantsLive = false }
         reset()
         profile.save()
@@ -918,8 +922,58 @@ private final class HIDSenderBridge {
         return VoiceFocus.accepts(ownApp: false, editing: false, secure: subrole as? String == "AXSecureTextField")
     }
 
+    private func launch(_ action: ButtonAction) {
+        guard mappingActive, wantsLive, permissionsReady, action.valid else { return }
+        actionError = ""
+        switch action.type {
+        case .openURL:
+            guard let url = action.webURL else { return }
+            NSWorkspace.shared.open(url, configuration: .init()) { [weak self] _, error in
+                if error != nil {
+                    DispatchQueue.main.async { self?.actionError = "无法打开网页，请检查地址和默认浏览器" }
+                }
+            }
+        case .openApp:
+            let url = URL(fileURLWithPath: action.target)
+            let failure = "应用不可用，请暂停映射并重新选择应用"
+            guard Bundle(url: url)?.object(forInfoDictionaryKey: "CFBundlePackageType") as? String == "APPL" else {
+                actionError = failure
+                return
+            }
+            NSWorkspace.shared.openApplication(at: url, configuration: .init()) { [weak self] _, error in
+                if error != nil { DispatchQueue.main.async { self?.actionError = failure } }
+            }
+        case .runShortcut:
+            guard let arguments = action.shortcutArguments,
+                  runningShortcuts.insert(action.target).inserted else { return }
+            let failure = "快捷指令未完成，请检查名称和授权，或在「快捷指令」中试运行"
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/bin/shortcuts")
+            task.arguments = arguments
+            task.standardInput = FileHandle.nullDevice
+            task.standardOutput = FileHandle.nullDevice
+            task.standardError = FileHandle.nullDevice
+            task.terminationHandler = { [weak self] process in
+                DispatchQueue.main.async { [weak self] in
+                    self?.runningShortcuts.remove(action.target)
+                    if process.terminationStatus != 0 { self?.actionError = failure }
+                }
+            }
+            do { try task.run() }
+            catch {
+                runningShortcuts.remove(action.target)
+                actionError = failure
+            }
+        }
+    }
+
     private func dispatch(_ outputs: [Output]) {
-        for case .shortcut(let binding, let down) in outputs {
+        for output in outputs {
+            if case .launch(let action) = output {
+                launch(action)
+                continue
+            }
+            guard case .shortcut(let binding, let down) = output else { continue }
             guard let shortcut = binding.shortcut else { continue }
             if mode == .live, let role = profile.voiceRole(binding.id) {
                 // Releases always pass through, even after the foreground app changes.
