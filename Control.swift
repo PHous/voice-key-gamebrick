@@ -26,7 +26,7 @@ enum SetupStep: Int, CaseIterable {
     }
 }
 
-struct Shortcut: Codable, Equatable {
+struct Shortcut: Codable, Hashable {
     var key: UInt16
     var flags: UInt64 = 0
     static let modifierMask: UInt64 = 0x9e0000
@@ -124,12 +124,24 @@ struct DeviceCandidate: Equatable {
 
 enum DeviceSelection {
     static func initial(from candidates: [DeviceCandidate]) -> UInt64? {
-        candidates.first { $0.external && $0.supported }?.registryID
+        let eligible = candidates.filter { $0.external && $0.supported }
+        return eligible.count == 1 ? eligible.first?.registryID : nil
     }
 
     static func reconnect(from candidates: [DeviceCandidate], last: DeviceIdentity?) -> UInt64? {
         guard let last else { return nil }
-        return candidates.first { $0.external && $0.supported && last.matches($0.identity) }?.registryID
+        let eligible = candidates.filter { $0.external && $0.supported }
+        let exact = eligible.filter { last.matches($0.identity) }
+        if exact.count == 1 { return exact[0].registryID }
+        guard eligible.count == 1, let only = eligible.first else { return nil }
+        let old = DeviceIdentity.usableSerial(last.serial)
+        let new = DeviceIdentity.usableSerial(only.identity.serial)
+        if let old, let new, old.caseInsensitiveCompare(new) != .orderedSame { return nil }
+        if let a = last.vendorID, let b = only.identity.vendorID, a != b { return nil }
+        if let a = last.productID, let b = only.identity.productID, a != b { return nil }
+        guard let previous = DeviceRegistry.production.definition(for: last),
+              DeviceRegistry.production.definition(for: only.identity) == previous else { return nil }
+        return only.registryID
     }
 }
 
@@ -155,6 +167,18 @@ struct DoubaoShortcuts: Equatable {
     var longPress: Shortcut?
     var toggle: Shortcut?
     var disabled: Bool
+    var longDisabled = false
+    var toggleDisabled = false
+    var savedLong: Shortcut? = nil
+    var savedToggle: Shortcut? = nil
+
+    func isDisabled(_ role: DeviceDefinition.VoiceRole?) -> Bool {
+        switch role {
+        case .longPress: return longDisabled
+        case .toggle: return toggleDisabled
+        case nil: return false
+        }
+    }
 
     static func read(defaults: UserDefaults = .standard, activityURL: URL = DoubaoShortcuts.activityURL) -> Self {
         var settings: [String: Any] = [:]
@@ -173,9 +197,6 @@ struct DoubaoShortcuts: Equatable {
                 }
             }
             for key in settingKeys where archived[key] != nil { settings[key] = archived[key] }
-        }
-        guard settings.keys.contains(where: { $0.hasSuffix("KeyCode") || $0.hasSuffix("KeyDisplay") }) else {
-            return Self(longPress: nil, toggle: nil, disabled: false)
         }
         return resolve(settings)
     }
@@ -276,7 +297,8 @@ struct DoubaoShortcuts: Equatable {
         let disabled = longEnabled == false && toggleEnabled == false &&
             (longKey != nil || toggleKey != nil || !settings.keys.contains { $0.hasSuffix("KeyCode") || $0.hasSuffix("KeyDisplay") })
         return Self(longPress: longEnabled == false ? nil : longKey,
-                    toggle: toggleEnabled == false ? nil : toggleKey, disabled: disabled)
+                    toggle: toggleEnabled == false ? nil : toggleKey, disabled: disabled,
+                    longDisabled: longEnabled == false, toggleDisabled: toggleEnabled == false, savedLong: longKey, savedToggle: toggleKey)
     }
 }
 
@@ -301,6 +323,21 @@ struct Profile: Codable, Equatable {
     var inputMethod: String? = nil
     var voiceMethods: [String: [String: Shortcut]]? = nil
     var doubaoAutomatic: [String: Shortcut]? = nil
+
+    func voiceRole(_ id: String) -> DeviceDefinition.VoiceRole? {
+        device.buttons.first { $0.id == id }?.voice
+    }
+
+    func otherVoiceKeys(_ id: String) -> Set<Shortcut> {
+        guard voiceRole(id) != nil else { return [] }
+        return Set(bindings.filter { $0.id != id && voiceRole($0.id) != nil }.compactMap(\.shortcut))
+    }
+
+    var voiceConflict: Bool {
+        guard boundIME != nil else { return false }
+        let keys = bindings.filter { voiceRole($0.id) != nil }.compactMap(\.shortcut)
+        return Set(keys).count != keys.count
+    }
 
     var boundIME: BoundIME? { inputMethod.flatMap(BoundIME.init(rawValue:)) }
 
@@ -360,7 +397,7 @@ struct Profile: Codable, Equatable {
             $0.hid.page != 0 && $0.usage != 0 && !$0.name.trimmingCharacters(in: .whitespaces).isEmpty && ($0.shortcut?.valid ?? true)
         }
     }
-    var ready: Bool { valid && bindings.contains { $0.shortcut != nil } }
+    var ready: Bool { valid && !voiceConflict && bindings.contains { $0.shortcut != nil } }
 }
 
 enum Output: Equatable {
@@ -412,5 +449,38 @@ struct ControllerState {
         active.removeAll()
         pressed.removeAll()
         return result
+    }
+}
+
+enum VoiceGesture {
+    case hold, tap
+
+    static func resolve(role: DeviceDefinition.VoiceRole?, ime: BoundIME?) -> Self {
+        role == .toggle && ime != nil ? .tap : .hold
+    }
+
+    // Milliseconds. A physical release must not generate a second tap.
+    static let tapDuration = 65
+}
+
+enum VoiceFocus {
+    static func accepts(ownApp: Bool, editing: Bool, secure: Bool) -> Bool {
+        !secure && (!ownApp || editing)
+    }
+}
+
+struct ConnectionRetry {
+    private var failures = 0
+    private var deadline: TimeInterval = 0
+    private var device: UInt64?
+
+    mutating func allow(_ id: UInt64, now: TimeInterval) -> Bool {
+        if device != id { self = Self(); device = id }
+        return now >= deadline
+    }
+
+    mutating func failed(now: TimeInterval) {
+        failures = min(failures + 1, 5)
+        deadline = now + 0.25 * Double(1 << (failures - 1))
     }
 }

@@ -3,6 +3,7 @@ import CoreGraphics
 
 @main struct ControlTest {
     static func main() throws {
+        testVoiceDispatch()
         for connected in [false, true] {
             for access in [false, true] {
                 assert(SetupStep.current(input: false, access: access, connected: connected) == .input)
@@ -82,6 +83,32 @@ import CoreGraphics
         saved.learnUsage(9, for: "B")
         assert(held.input(usage: 5, down: false, profile: saved) == [.shortcut(first, false)])
         assert(held.pressed.isEmpty && held.reset().isEmpty)
+    }
+
+    static func testVoiceDispatch() {
+        var profile = Profile()
+        let hold = VoiceGesture.resolve(role: profile.voiceRole("A"), ime: .doubao)
+        let tap = VoiceGesture.resolve(role: profile.voiceRole("B"), ime: .doubao)
+        assert(hold == .hold && tap == .tap)
+        assert(VoiceGesture.tapDuration > 0 && VoiceGesture.tapDuration < 200)
+        assert(VoiceGesture.resolve(role: .toggle, ime: nil) == .hold)
+        profile.applyVoiceShortcuts(["A": DoubaoShortcuts.fn, "B": DoubaoShortcuts.fn], using: .doubao)
+        assert(profile.voiceConflict && !profile.ready)
+        profile.applyVoiceShortcuts(["B": DoubaoShortcuts.rightOption], using: .doubao)
+        assert(!profile.voiceConflict && profile.ready)
+        assert(!VoiceFocus.accepts(ownApp: true, editing: false, secure: false))
+        assert(VoiceFocus.accepts(ownApp: true, editing: true, secure: false))
+        assert(VoiceFocus.accepts(ownApp: false, editing: false, secure: false))
+        assert(!VoiceFocus.accepts(ownApp: false, editing: true, secure: true))
+        var retry = ConnectionRetry()
+        assert(retry.allow(1, now: 0))
+        retry.failed(now: 0)
+        assert(!retry.allow(1, now: 0.1) && retry.allow(1, now: 0.25))
+        retry.failed(now: 0.25)
+        assert(!retry.allow(1, now: 0.5) && retry.allow(2, now: 0.5))
+        let keys = DoubaoShortcuts.resolve(["isGloableASRShortcutEnable": false, "asrShortcutKeyCode": 61])
+        assert(keys.toggleDisabled && keys.toggle == nil && !keys.longDisabled)
+        assert(keys.savedToggle == DoubaoShortcuts.rightOption)
     }
 
     static func testPostingLifecycle() {
@@ -392,6 +419,16 @@ import CoreGraphics
             external: true
         )
         assert(DeviceSelection.reconnect(from: [unsupported, reconnected], last: identity) == 99)
+        let renamed = DeviceCandidate(
+            registryID: 123,
+            identity: DeviceIdentity(name: "GameBrick", transport: "USB", vendorID: identity.vendorID,
+                                     productID: identity.productID, serial: identity.serial),
+            supported: true, external: true
+        )
+        assert(DeviceSelection.reconnect(from: [renamed], last: identity) == 123)
+        assert(DeviceSelection.reconnect(from: [connected, renamed], last: identity) == 2)
+        assert(DeviceSelection.initial(from: [connected, renamed]) == nil)
+        assert(DeviceSelection.reconnect(from: [connected, reconnected], last: identity) == nil)
         let differentSerial = DeviceCandidate(
             registryID: 100,
             identity: DeviceIdentity(

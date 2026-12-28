@@ -213,7 +213,9 @@ struct Dashboard: View {
             editingShortcut = nil
             choosingIME = false
         }
-        .onChange(of: model.profile) { _, _ in model.profileChanged() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didActivateApplicationNotification)) { _ in
+            model.foregroundChanged()
+        }
         .onChange(of: model.showPermissionGuide, initial: true) { _, requested in
             if requested {
                 page = .setup
@@ -231,7 +233,8 @@ struct Dashboard: View {
                let index = model.profile.bindings.firstIndex(where: { $0.id == id }) {
                 ShortcutEditor(name: model.profile.bindings[index].name,
                                forWeChat: false,
-                               shortcut: $model.profile.bindings[index].shortcut)
+                               shortcut: $model.profile.bindings[index].shortcut,
+                               reserved: model.profile.boundIME == nil ? [] : model.profile.otherVoiceKeys(id))
             }
         }
         .sheet(isPresented: $choosingIME) {
@@ -278,15 +281,14 @@ struct Dashboard: View {
             Text(model.mappingStatus)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(mappingStatusColor)
-            Toggle("", isOn: Binding(
-                get: { model.wantsLive },
-                set: { model.setMappingEnabled($0) }
-            ))
-            .labelsHidden()
-            .toggleStyle(.switch)
-            .tint(red)
+            Button {
+                model.setMappingEnabled(!model.wantsLive)
+            } label: {
+                Label(model.wantsLive ? "暂停映射" : "启用映射", systemImage: model.wantsLive ? "pause.fill" : "play.fill")
+            }
+            .buttonStyle(KeyActionStyle(primary: !model.wantsLive))
             .disabled(model.learning != nil || choosingIME || editingShortcut != nil || editingName != nil || (!model.wantsLive && !model.profile.ready))
-            .accessibilityLabel("映射开关")
+            .accessibilityLabel(model.wantsLive ? "暂停映射" : "启用映射")
             .accessibilityValue(model.mappingStatus)
         }
         .padding(.bottom, 17)
@@ -304,10 +306,15 @@ struct Dashboard: View {
                 if !model.profile.device.voiceIDs.isEmpty {
                     Text("输入法").foregroundStyle(muted)
                     Text(model.profile.boundIME?.rawValue ?? "未绑定").fontWeight(.semibold)
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(Color.white.opacity(0.75), in: Capsule())
+                    if model.profile.device.layout == .gameBrick && model.profile.boundIME != nil {
+                        Text("A 按住  ·  B 点按").font(.callout).foregroundStyle(muted)
+                    }
                 }
                 if model.wantsLive {
                     Button("暂停并编辑") { model.setMappingEnabled(false) }
-                        .buttonStyle(KeyActionStyle())
+                        .buttonStyle(KeyActionStyle(quiet: true))
                 } else if !model.profile.device.voiceIDs.isEmpty {
                     Button { choosingIME = true } label: {
                         Text(model.profile.boundIME == nil ? "选择输入法" : "更换输入法")
@@ -316,6 +323,14 @@ struct Dashboard: View {
                     .disabled(!model.canEditMappings)
                 }
                 Spacer()
+            }
+            if model.profile.voiceConflict {
+                Label("两个语音按键用了同一快捷键，请分别设置长按和点按。", systemImage: "exclamationmark.circle").foregroundStyle(red)
+            } else if !model.voiceHint.isEmpty {
+                Label(model.voiceHint, systemImage: "text.cursor").foregroundStyle(muted)
+            } else if model.profile.boundIME != nil {
+                Text("切到输入框后按手柄。首按无效时，请核对输入法的全局语音设置。")
+                    .font(.callout).foregroundStyle(muted)
             }
             MappingCanvas(
                 layout: model.profile.device.layout,
@@ -538,6 +553,7 @@ private struct MappingCanvas: View {
                     onSimulate: onSimulate
                 )
                 .frame(width: layout.modelWidth, height: layout.modelHeight)
+                .anchorPreference(key: MappingAnchorKey.self, value: .bounds) { ["shell": $0] }
                 .position(x: proxy.size.width / 2, y: layout.modelCenterY)
                 .zIndex(1)
 
@@ -593,11 +609,11 @@ private struct MappingLayout {
         case "↑":
             CGPoint(x: cardWidth / 2, y: leftCardY(0))
         case "←":
-            CGPoint(x: cardWidth / 2, y: leftCardY(1))
-        case "→":
             CGPoint(x: cardWidth / 2, y: leftCardY(2))
-        case "↓":
+        case "→":
             CGPoint(x: cardWidth / 2, y: leftCardY(3))
+        case "↓":
+            CGPoint(x: cardWidth / 2, y: leftCardY(1))
         case "A":
             CGPoint(x: width - cardWidth / 2, y: controlsCenterY - actionButtonOffset)
         case "B":
@@ -622,25 +638,31 @@ private struct MappingLines: View {
                       let targetAnchor = anchors["row:\(binding.id)"] else { continue }
                 let source = proxy[sourceAnchor]
                 let target = proxy[targetAnchor]
-                let start = CGPoint(x: source.midX, y: source.midY)
+                let start: CGPoint
                 let end: CGPoint
                 let horizontal: Bool
                 if target.maxX < source.minX {
+                    start = CGPoint(x: source.minX - 2, y: source.midY)
                     end = CGPoint(x: target.maxX + 9, y: target.midY)
                     horizontal = true
                 } else if target.minX > source.maxX {
+                    start = CGPoint(x: source.maxX + 2, y: source.midY)
                     end = CGPoint(x: target.minX - 9, y: target.midY)
                     horizontal = true
                 } else if target.maxY < source.minY {
+                    start = CGPoint(x: source.midX, y: source.minY - 2)
                     end = CGPoint(x: target.midX, y: target.maxY + 9)
                     horizontal = false
                 } else if target.minY > source.maxY {
+                    start = CGPoint(x: source.midX, y: source.maxY + 2)
                     end = CGPoint(x: target.midX, y: target.minY - 9)
                     horizontal = false
                 } else {
+                    start = CGPoint(x: source.midX, y: source.midY)
                     end = CGPoint(x: target.midX, y: target.midY)
                     horizontal = true
                 }
+                // Route direction keys behind the shell rather than across the D-pad.
                 let distance = horizontal ? abs(end.x - start.x) : abs(end.y - start.y)
                 let bend = max(24, min(72, distance * 0.46))
                 let active = pressed.contains(binding.hid)
@@ -663,6 +685,16 @@ private struct MappingLines: View {
                         control1: CGPoint(x: start.x, y: start.y + direction * bend),
                         control2: CGPoint(x: end.x, y: end.y - direction * bend)
                     )
+                }
+                if let shell = anchors["shell"], target.maxX < source.minX {
+                    let edge = proxy[shell].minX - 3
+                    let port = CGPoint(x: edge, y: end.y + (start.y - end.y) * 0.22)
+                    var line = Path()
+                    line.move(to: end)
+                    line.addLine(to: port)
+                    context.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: active ? 2.4 : 1.4, lineCap: .round))
+                    context.fill(Path(ellipseIn: CGRect(x: port.x - 2, y: port.y - 2, width: 4, height: 4)), with: .color(color))
+                    continue
                 }
                 context.stroke(
                     path,
@@ -708,7 +740,7 @@ private struct MappingRow: View {
 
             Button(action: onEditName) {
                 HStack(spacing: 5) {
-                    Text(binding.name)
+                    Text(binding.name == "语音键 A" ? "按住说话" : (binding.name == "语音键 B" ? "点按启停" : binding.name))
                         .font(.system(size: 12.5, weight: .medium))
                         .lineLimit(1)
                     if editable {
@@ -935,7 +967,7 @@ struct NameEditor: View {
             Text("按键名称").font(.system(size: 18, weight: .semibold))
             TextField("名称", text: $draft)
             HStack {
-                Button("取消") { dismiss() }.buttonStyle(KeyActionStyle())
+                Button("取消") { dismiss() }.buttonStyle(KeyActionStyle(quiet: true))
                 Spacer()
                 Button("保存") {
                     name = draft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -958,16 +990,23 @@ private let readyGreen = Color(red: 0.14, green: 0.42, blue: 0.27)
 
 private struct KeyActionStyle: ButtonStyle {
     var primary = false
+    var quiet = false
     @Environment(\.isEnabled) private var enabled
+
+    @State private var hovered = false
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.system(size: 13, weight: .medium))
+            .font(.system(size: 13, weight: .semibold, design: .rounded))
             .padding(.horizontal, 13)
-            .frame(minHeight: 30)
+            .frame(minHeight: 34)
             .foregroundStyle(primary ? .white : ink)
-            .background(primary ? red : Color.white.opacity(0.6), in: RoundedRectangle(cornerRadius: 7))
-            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(primary ? .clear : hairline))
+            .background(primary ? red : (quiet ? .clear : Color.white.opacity(hovered ? 1 : 0.76)), in: RoundedRectangle(cornerRadius: 11))
+            .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(primary || quiet ? .clear : (hovered ? red.opacity(0.5) : hairline)))
+            .shadow(color: (primary ? red : ink).opacity(enabled && !quiet ? 0.10 : 0), radius: 3, y: 2)
+            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .onHover { hovered = $0 }
+            .animation(.easeOut(duration: 0.12), value: hovered)
             .opacity(enabled ? (configuration.isPressed ? 0.7 : 1) : 0.45)
             .contentShape(Rectangle())
     }
@@ -1018,6 +1057,7 @@ private struct FirstRunGuide: View {
                 Rectangle().fill(hairline).frame(height: 1)
                 milestone(.complete, model.profile.ready ? "开始使用" : "选择输入法")
             }
+            .frame(width: 408, alignment: .leading)
             VStack(alignment: .leading, spacing: 16) {
                 Text(title).font(.system(size: 20, weight: .semibold))
                 switch step {
@@ -1248,69 +1288,124 @@ struct InputMethodBinding: View {
         !model.profile.ready && model.permissionsReady && model.isConnected
     }
 
+    private func suggestions(_ snapshot: DoubaoShortcuts) -> [String: Shortcut] {
+        var keys = model.profile.device.voiceMappings(snapshot)
+        for id in model.profile.device.voiceIDs where keys[id] == nil {
+            switch model.profile.voiceRole(id) {
+            case .toggle: keys[id] = snapshot.savedToggle
+            case .longPress: keys[id] = snapshot.savedLong
+            case nil: break
+            }
+        }
+        return keys
+    }
+
+    private func conflicts(_ keys: [String: Shortcut]) -> Bool {
+        let values = model.profile.device.voiceIDs.compactMap { id in
+            selected.contains(id) ? keys[id] : current(id)
+        }
+        return Set(values).count != values.count
+    }
+
+    private func voiceLabel(_ id: String) -> String {
+        switch model.profile.voiceRole(id) {
+        case .longPress: return "\(id) · 按住说话"
+        case .toggle: return "\(id) · 点按启停"
+        case nil: return id
+        }
+    }
+
     private func current(_ id: String) -> Shortcut? {
         model.profile.bindings.first { $0.id == id }?.shortcut
     }
 
     var body: some View {
         if let id = wechatKey {
-            ShortcutEditor(name: id, forWeChat: true, startOnConfirm: startOnConfirm, shortcut: Binding(
+            ShortcutEditor(name: voiceLabel(id), forWeChat: true, startOnConfirm: startOnConfirm, shortcut: Binding(
                 get: { current(id) },
                 set: { if let value = $0 { model.applyVoiceShortcuts([id: value], using: .wechat, enable: startOnConfirm) } }
-            ))
+            ), reserved: model.profile.otherVoiceKeys(id))
         } else {
             VStack(alignment: .leading, spacing: 18) {
                 if let preview {
-                    let mappings = model.profile.device.voiceMappings(preview)
+                    let mappings = suggestions(preview)
                     Text("确认豆包语音按键").font(.title3.bold())
-                    Text(preview.disabled ? "豆包语音快捷键已关闭。" :
-                            mappings.isEmpty ? "未读取到快捷键，可返回映射页手动录制。" :
-                            "选择用来启动豆包语音的手柄按键。").foregroundStyle(muted)
-                    ForEach(model.profile.device.voiceIDs, id: \.self) { id in
-                        let value = mappings[id]
-                        let available = value != nil
-                        Toggle(isOn: Binding(get: { selected.contains(id) }, set: { checked in
-                            if checked { selected.insert(id) } else { selected.remove(id) }
-                        })) {
-                            HStack {
-                                Text(id).bold().frame(width: 28)
-                                Text(current(id)?.title ?? "未设置")
-                                Spacer()
-                                Image(systemName: "arrow.right").foregroundStyle(muted)
-                                Text(value?.title ?? "保留原设置")
-                                    .frame(width: 155, alignment: .trailing)
+                    Text("快捷键可能来自旧记录，请与豆包核对。未勾选的键保留当前设置。")
+                        .font(.callout).foregroundStyle(muted)
+                    VStack(spacing: 8) {
+                        ForEach(model.profile.device.voiceIDs, id: \.self) { id in
+                            let value = mappings[id]
+                            let checked = selected.contains(id)
+                            Button {
+                                if checked { selected.remove(id) } else { selected.insert(id) }
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                                        .foregroundStyle(checked ? red : muted)
+                                    Text(voiceLabel(id)).fontWeight(.semibold)
+                                    Spacer()
+                                    Text(value?.title ?? "未读取到").fontWeight(.medium)
+                                    if preview.isDisabled(model.profile.voiceRole(id)) {
+                                        Text("核对开关").font(.caption).foregroundStyle(red)
+                                    }
+                                }
+                                .padding(14).background(.white.opacity(0.8), in: RoundedRectangle(cornerRadius: 12))
+                                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(checked ? red.opacity(0.6) : hairline))
                             }
+                            .buttonStyle(.plain)
+                            .disabled(value == nil)
                         }
-                        .toggleStyle(.checkbox)
-                        .tint(red)
-                        .disabled(!available)
+                    }
+                    if conflicts(mappings) {
+                        Text("长按和点按需要不同的快捷键，请返回手动录制。").foregroundStyle(red)
                     }
                     HStack {
-                        Button("返回") { self.preview = nil }.buttonStyle(KeyActionStyle())
+                        Button("返回") { self.preview = nil }.buttonStyle(KeyActionStyle(quiet: true))
                         Spacer()
-                        Button("取消") { dismiss() }.buttonStyle(KeyActionStyle())
+                        Button("取消") { dismiss() }.buttonStyle(KeyActionStyle(quiet: true))
                         Button(startOnConfirm ? "绑定并启用" : "确认绑定") {
                             model.applyVoiceShortcuts(mappings.filter { selected.contains($0.key) }, using: .doubao, enable: startOnConfirm)
                             dismiss()
                         }
                         .buttonStyle(KeyActionStyle(primary: true))
-                        .disabled(selected.isEmpty || !model.canEditMappings)
+                        .disabled(selected.isEmpty || conflicts(mappings) || !model.canEditMappings)
                     }
                 } else {
                     Text("选择语音输入法").font(.title3.bold())
-                    Picker("输入法", selection: $source) {
+                    if model.profile.device.layout == .gameBrick {
+                        Text("按住 A 说话，松开结束。点 B 开始，再点一次结束。")
+                            .foregroundStyle(muted)
+                    }
+                    HStack(spacing: 12) {
                         ForEach(BoundIME.allCases, id: \.self) { method in
-                            Text(method.rawValue).tag(method)
+                            Button { source = method } label: {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack {
+                                        Image(systemName: method == .doubao ? "waveform" : "message.fill")
+                                        Spacer()
+                                        Image(systemName: source == method ? "checkmark.circle.fill" : "circle")
+                                    }.foregroundStyle(source == method ? red : muted)
+                                    Text(method.rawValue).font(.headline)
+                                    Text(method == .doubao ? "读取语音快捷键" : "手动录制快捷键")
+                                        .font(.caption).foregroundStyle(muted)
+                                }
+                                .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                                .background(source == method ? red.opacity(0.06) : Color.white.opacity(0.8),
+                                            in: RoundedRectangle(cornerRadius: 14))
+                                .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(source == method ? red : hairline))
+                            }.buttonStyle(.plain)
+                            .accessibilityAddTraits(source == method ? .isSelected : [])
                         }
                     }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
                     if source == .wechat {
-                        Picker("手柄按键", selection: $targetKey) {
+                        HStack {
                             ForEach(model.profile.device.voiceIDs, id: \.self) { id in
-                                Text(id).tag(id)
+                                Button(voiceLabel(id)) { targetKey = id }
+                                    .buttonStyle(KeyActionStyle(primary: targetKey == id))
                             }
-                        }.pickerStyle(.segmented)
+                        }
+                        Text("请按微信实际支持的模式分别录制，两个按键需使用不同快捷键。")
+                            .font(.callout).foregroundStyle(muted)
                     }
                     HStack {
                         Button(model.profile.ready ? "取消" : "自定义按键") { dismiss() }.buttonStyle(KeyActionStyle())
@@ -1338,7 +1433,7 @@ struct InputMethodBinding: View {
                 }
             }
             .padding(24)
-            .frame(width: 460)
+            .frame(width: 500)
             .background(paper)
             .foregroundStyle(ink)
             .preferredColorScheme(.light)
@@ -1352,6 +1447,7 @@ struct ShortcutEditor: View {
     let forWeChat: Bool
     var startOnConfirm = false
     @SwiftUI.Binding var shortcut: Shortcut?
+    var reserved: Set<Shortcut> = []
     @Environment(\.dismiss) private var dismiss
     @State private var monitor: Any?
     @State private var candidate: Shortcut?
@@ -1380,6 +1476,9 @@ struct ShortcutEditor: View {
                 .font(.system(size: 28, weight: .semibold, design: .rounded))
                 .frame(maxWidth: .infinity, minHeight: 85)
                 .background(Color.white.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+            if let candidate, reserved.contains(candidate) {
+                Text("另一颗语音键已使用这个快捷键，请换一个。").foregroundStyle(red)
+            }
             HStack {
                 if !forWeChat && shortcut != nil {
                     Button("清除快捷键") {
@@ -1389,13 +1488,13 @@ struct ShortcutEditor: View {
                     .buttonStyle(KeyActionStyle())
                 }
                 Spacer()
-                Button("取消") { dismiss() }.buttonStyle(KeyActionStyle())
+                Button("取消") { dismiss() }.buttonStyle(KeyActionStyle(quiet: true))
                 Button(forWeChat ? (startOnConfirm ? "绑定并启用" : "确认绑定") : "保存") {
                     shortcut = candidate
                     dismiss()
                 }
                 .buttonStyle(KeyActionStyle(primary: true))
-                .disabled(candidate == nil)
+                .disabled(candidate == nil || candidate.map(reserved.contains) == true)
             }
         }
         .padding(24)

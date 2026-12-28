@@ -184,7 +184,9 @@ private final class HIDSenderBridge {
 
 @MainActor final class Model: ObservableObject {
     enum Mode: String { case demo = "模拟", probe = "读取设备", live = "已启用" }
-    @Published var profile: Profile
+    @Published var profile: Profile {
+        didSet { if oldValue != profile { profileChanged() } }
+    }
     @Published var devices: [Device] = []
     @Published var deviceID: UInt64? = nil
     @Published var selectedIdentity: DeviceIdentity? = nil
@@ -219,7 +221,7 @@ private final class HIDSenderBridge {
     }
 
     private var state = ControllerState()
-    private let manager = IOHIDManagerCreate(kCFAllocatorDefault, 0)
+    private var manager = IOHIDManagerCreate(kCFAllocatorDefault, 0)
     private var managerOpen = false
     private var active: Device?
     private var timer: Timer?
@@ -241,6 +243,12 @@ private final class HIDSenderBridge {
     private let eventTag: Int64 = 0x564B4742
     private var posting = ShortcutPostingState()
     private var discoveryTick = 0
+    private var retry = ConnectionRetry()
+    private var nextManagerAttempt: TimeInterval = 0
+    private var pulse = [String: DispatchWorkItem]()
+    @Published var voiceHint = ""
+    private var lastSwitch = ProcessInfo.processInfo.systemUptime
+
     private var activeMissingTicks = 0
     private let selectedIdentityKey = "gamebrick-selected-device-v1"
 
@@ -376,6 +384,14 @@ private final class HIDSenderBridge {
         return NSWorkspace.shared.open(url)
     }
 
+    func foregroundChanged() {
+        lastSwitch = ProcessInfo.processInfo.systemUptime
+        voiceHint = ""
+        append("切换前台 · 监听\(mode == .live ? "已启用" : "未启用")")
+        restoreTapIfNeeded()
+        if active == nil { discoverAndReconnect() }
+    }
+
     func applicationDidBecomeActive() {
         refreshPermissions()
     }
@@ -384,6 +400,12 @@ private final class HIDSenderBridge {
         guard !sleeping, !restarting else { return }
         if active != nil { closeDevice(reason: "正在重新扫描设备", preserveSelection: true) }
         closeManager()
+        manager = IOHIDManagerCreate(kCFAllocatorDefault, 0)
+        IOHIDManagerSetDeviceMatching(manager, nil)
+        registerManagerCallbacks()
+        senderBridge = nil
+        retry = ConnectionRetry()
+        nextManagerAttempt = ProcessInfo.processInfo.systemUptime + 4
         guard inputMonitoring else {
             devices = []
             status = "等待输入监控授权 · 开启后可自动读取手柄"
@@ -451,7 +473,9 @@ private final class HIDSenderBridge {
             return
         }
         deviceID = nil
-        if selectedIdentity != nil {
+        if candidates.filter({ $0.supported && $0.external }).count > 1 {
+            status = "检测到多台手柄，请选定要使用的设备"
+        } else if selectedIdentity != nil {
             status = wantsLive ? "等待设备重新连接 · 映射会自动恢复" : "等待设备连接"
         } else if found.isEmpty {
             status = "等待连接 \(profile.device.title)"
@@ -484,11 +508,14 @@ private final class HIDSenderBridge {
     private func openSelected() {
         guard !sleeping, inputMonitoring, active == nil, let device = selectedDevice,
               device.definition == profile.device else { return }
+        guard retry.allow(device.id, now: ProcessInfo.processInfo.systemUptime) else { return }
         let result = IOHIDDeviceOpen(device.raw, IOOptionBits(kIOHIDOptionsTypeNone))
         guard result == kIOReturnSuccess else {
-            status = "无法读取设备 (\(result)) · 请检查输入监控权限"
+            retry.failed(now: ProcessInfo.processInfo.systemUptime)
+            status = "正在重试读取设备 (\(result)) · 请检查输入监控权限"
             return
         }
+        retry = ConnectionRetry()
         active = device
         deviceID = device.id
         selectedIdentity = device.identity
@@ -548,6 +575,7 @@ private final class HIDSenderBridge {
     }
 
     private func handleRemoval(of id: UInt64) {
+        if active?.id == id || deviceID == id { retry = ConnectionRetry() }
         devices.removeAll { $0.id == id }
         let selectedWasRemoved = active?.id == id || deviceID == id
         if selectedWasRemoved {
@@ -606,6 +634,13 @@ private final class HIDSenderBridge {
     }
 
     func reset() {
+        for (id, work) in pulse {
+            work.cancel()
+            if let shortcut = profile.bindings.first(where: { $0.id == id })?.shortcut {
+                post(shortcut, id: id, down: false)
+            }
+        }
+        pulse.removeAll()
         dispatch(state.reset())
         sync()
     }
@@ -623,6 +658,10 @@ private final class HIDSenderBridge {
 
     func start(live: Bool) {
         if !live { disableMapping(); return }
+        if profile.voiceConflict {
+            status = "请为按住说话和点按启停设置不同快捷键"
+            return
+        }
         guard profile.ready else {
             status = "请先为至少一颗按键设置快捷键"
             return
@@ -654,7 +693,7 @@ private final class HIDSenderBridge {
             status = "未能拦截原始按键 · 请选择外接手柄"
             return
         }
-        if senderBridge == nil { senderBridge = HIDSenderBridge() }
+        senderBridge = HIDSenderBridge()
         guard let senderBridge else {
             status = "未能拦截原始按键 · 系统来源识别不可用"
             return
@@ -707,7 +746,8 @@ private final class HIDSenderBridge {
 
     private func filterEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            reset()
+            restoreTapIfNeeded()
+            append("映射监听中断 · 已尝试重新启用")
             return Unmanaged.passUnretained(event)
         }
         guard mode == .live, [.keyDown, .keyUp, .flagsChanged].contains(type),
@@ -801,8 +841,12 @@ private final class HIDSenderBridge {
         guard !sleeping else { return }
         restoreTapIfNeeded()
         discoveryTick += 1
-        if discoveryTick >= 8 && inputMonitoring && managerOpen {
+        if discoveryTick >= 8 && inputMonitoring && !restarting {
             discoveryTick = 0
+            if !managerOpen && ProcessInfo.processInfo.systemUptime >= nextManagerAttempt {
+                refresh()
+                return
+            }
             discoverAndReconnect()
             if wantsLive && permissionsReady && active != nil && mode != .live {
                 enableMapping()
@@ -825,7 +869,6 @@ private final class HIDSenderBridge {
         let firstShortcut = enable && !profile.ready && permissionsReady && isConnected
         profile = updated
         if firstShortcut {
-            profileChanged()
             setMappingEnabled(true)
         }
     }
@@ -856,10 +899,63 @@ private final class HIDSenderBridge {
         event.post(tap: .cghidEventTap)
     }
 
+    private func hasVoiceTarget() -> Bool {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return !NSApp.isActive }
+        let own = app.processIdentifier == getpid() || NSApp.isActive
+        if own {
+            let field = NSApp.keyWindow?.firstResponder as? NSTextView
+            return VoiceFocus.accepts(ownApp: true, editing: field?.isEditable == true, secure: false)
+        }
+        let target = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(target, 0.04)
+        var focused: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(target, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return true }
+        let element = focused as! AXUIElement
+        AXUIElementSetMessagingTimeout(element, 0.04)
+        var subrole: CFTypeRef?
+        AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole)
+        return VoiceFocus.accepts(ownApp: false, editing: false, secure: subrole as? String == "AXSecureTextField")
+    }
+
     private func dispatch(_ outputs: [Output]) {
         for case .shortcut(let binding, let down) in outputs {
-            append("\(mode == .live ? "发送" : "预览") · \(binding.name) · \(down ? "按下" : "松开") · \(binding.shortcut?.title ?? "未设置")")
-            if let shortcut = binding.shortcut { post(shortcut, id: binding.id, down: down) }
+            guard let shortcut = binding.shortcut else { continue }
+            if mode == .live, let role = profile.voiceRole(binding.id) {
+                // Releases always pass through, even after the foreground app changes.
+                if down {
+                    guard hasVoiceTarget() else {
+                        voiceHint = "切到要输入文字的应用后再按"
+                        append(voiceHint)
+                        continue
+                    }
+                    voiceHint = ""
+                    let elapsed = Int((ProcessInfo.processInfo.systemUptime - lastSwitch) * 1000)
+                    append("切换后 \(elapsed) ms · 监听\(tap.map { CGEvent.tapIsEnabled(tap: $0) } == true ? "正常" : "中断")")
+                }
+                let gesture = VoiceGesture.resolve(role: role, ime: profile.boundIME)
+                if gesture == .tap {
+                    guard down else { continue }
+                    if let previous = pulse.removeValue(forKey: binding.id) {
+                        previous.cancel()
+                        post(shortcut, id: binding.id, down: false)
+                    }
+                    post(shortcut, id: binding.id, down: true)
+                    let release = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        self.pulse[binding.id] = nil
+                        self.post(shortcut, id: binding.id, down: false)
+                    }
+                    pulse[binding.id] = release
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(VoiceGesture.tapDuration), execute: release)
+                } else {
+                    post(shortcut, id: binding.id, down: down)
+                }
+                if down { append("\(gesture == .tap ? "点按" : "按住") · \(binding.id) · \(shortcut.title)") }
+                continue
+            }
+            append("\(mode == .live ? "发送" : "预览") · \(binding.name) · \(down ? "按下" : "松开") · \(shortcut.title)")
+            post(shortcut, id: binding.id, down: down)
         }
     }
 

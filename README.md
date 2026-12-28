@@ -22,6 +22,13 @@ open .build
 3. 选中手柄，暂停映射，点 A 键录入刚才试过的快捷键。开启映射，回到文档里按住 A 说一句话。
 4. 如果按 A 却亮起了别的键，暂停映射，在设置中做按键校准。能触发但没声音时，检查输入法和 Mac 的声音输入设备。
 
+## 语音按键与断线重连
+
+- 先在输入法里确认两个独立的语音快捷键。选择豆包时，预览只展示本机读取的参考值。标着「核对开关」的键需手动勾选，旧记录不会禁止出键。微信按实际设置分别录制。手柄不会修改输入法的设置。
+- 绑定后按住 A 说话，松开结束。B 每按一次发送一次短按，由输入法负责开始和停止。两个动作共用同一个快捷键时，请先改成不同的快捷键再启用。
+- 在 Voice Key 主界面按 A/B 只显示按键反馈。切换到目标应用，点选空白输入框，直接按手柄。如果第一次无效，先对比实体键盘的同一快捷键，再检查输入法的全局语音开关。应用不会向输入框写入占位文字。
+- 断开后会自动查找已选手柄。多台手柄无法区分或序列号冲突时，请在左栏手动选择。若配对到鼠标模式，请按配对向导切回键盘模式。
+
 ## 社区版与 Agent 安装
 
 在 Mac 上安装 Python 3 后运行 `./community.sh`。脚本会编译源码包中的代码，检查双架构、签名和磁盘镜像，在临时用户目录测试安装，再把 DMG、源码、安装脚本及校验清单放入 `.build/community/` 下的新目录。社区版使用独立标识 `local.voicekey.gamebrick.community`，采用临时签名，未经 Apple 公证。详见 [安装说明](COMMUNITY.txt)。
@@ -34,7 +41,7 @@ shasum -a 256 -c SHA256SUMS && /bin/sh ./install-community.sh
 
 ## 开发与测试
 
-基于 0.4.11（build 20）。App.swift 是界面和启动入口，Model.swift 负责设备与权限，Control.swift 处理按键和映射。新增手柄时参考 Devices/GameBrick.swift，在 DeviceDefinition.swift 注册设备，通过 DeviceInput.swift 解析报告。Installation.swift 管理安装路径与版本校验。ControlTest.swift 单独编译，覆盖快捷键、断线重连、配置迁移、报告解析及豆包快捷键同步。
+基于 0.4.11（build 21）。App.swift 是界面和启动入口，Model.swift 负责设备与权限，Control.swift 处理按键和映射。新增手柄时参考 Devices/GameBrick.swift，在 DeviceDefinition.swift 注册设备，通过 DeviceInput.swift 解析报告。Installation.swift 管理安装路径与版本校验。ControlTest.swift 单独编译，覆盖快捷键、断线重连、配置迁移、报告解析及豆包快捷键同步。
 
 实机检查时，分别试一次短按、长按和按住时断开连接，确认快捷键及时释放。重新连接后检查按键映射是否恢复。
 
